@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.ConsoleLogEntry
 import com.example.data.EditorPreferences
+import com.example.data.PreviewOrientationMode
 import com.example.data.ProjectFileNode
 import com.example.data.ProjectRepository
 import com.example.data.ProjectSummary
@@ -107,6 +108,7 @@ fun EditorModalsHost(
     onSetFontSize: (Float) -> Unit,
     onSetShowLineNumbers: (Boolean) -> Unit,
     onSetWordWrap: (Boolean) -> Unit,
+    onSetPreviewOrientation: (PreviewOrientationMode) -> Unit,
 ) {
     val tokens = GDScriptPadTheme.tokens
 
@@ -194,6 +196,7 @@ fun EditorModalsHost(
                     onSetFontSize = onSetFontSize,
                     onSetShowLineNumbers = onSetShowLineNumbers,
                     onSetWordWrap = onSetWordWrap,
+                    onSetPreviewOrientation = onSetPreviewOrientation,
                 )
             }
         }
@@ -1267,6 +1270,7 @@ private fun EditorSettingsSheet(
     onSetFontSize: (Float) -> Unit,
     onSetShowLineNumbers: (Boolean) -> Unit,
     onSetWordWrap: (Boolean) -> Unit,
+    onSetPreviewOrientation: (PreviewOrientationMode) -> Unit,
 ) {
     val tokens = GDScriptPadTheme.tokens
     Column(
@@ -1296,6 +1300,35 @@ private fun EditorSettingsSheet(
                     activeTrackColor = tokens.accentPrimary,
                 ),
             )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Preview orientation", style = MaterialTheme.typography.bodyMedium, color = tokens.textPrimary)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PreviewOrientationMode.entries.forEach { mode ->
+                    val selected = preferences.previewOrientation == mode
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { onSetPreviewOrientation(mode) },
+                        shape = RoundedCornerShape(50),
+                        color = if (selected) tokens.accentPrimary.copy(alpha = 0.22f) else tokens.surfaceSecondary,
+                        border = BorderStroke(1.dp, if (selected) tokens.accentPrimary else tokens.borderSubtle),
+                    ) {
+                        Text(
+                            text = if (mode == PreviewOrientationMode.PORTRAIT) "${mode.label} (default)" else mode.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (selected) tokens.accentPrimary else tokens.textSecondary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+            }
         }
 
         PreferenceSwitchRow("Auto-save (debounced 1.2s)", preferences.autoSaveEnabled, onSetAutoSave)

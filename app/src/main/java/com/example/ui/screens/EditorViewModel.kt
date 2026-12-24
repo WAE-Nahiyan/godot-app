@@ -13,6 +13,7 @@ import com.example.data.FindReplaceState
 import com.example.data.ImportProgress
 import com.example.data.LogLevel
 import com.example.data.PreferencesStore
+import com.example.data.PreviewOrientationMode
 import com.example.data.ProjectFileNode
 import com.example.data.ProjectRepository
 import com.example.data.ProjectSummary
@@ -27,6 +28,7 @@ import com.example.diagnostics.DiagnosticStore
 import com.example.editor.CodeEditorUtils
 import com.example.editor.OfflineSmartTools
 import com.example.editor.ProjectSearchFileGroup
+import com.example.godot.GodotPreviewActivity
 import com.example.godot.GodotRuntimeManager
 import com.example.ui.components.PillSnackbarData
 import com.example.ui.components.SnackbarTone
@@ -1063,7 +1065,9 @@ class EditorViewModel(
         )
         _uiState.update { it.copy(isPreparingPreview = false, isPreviewRunning = true) }
         appendConsoleLog(LogLevel.INFO, "Runner", "Launching '${project.name}' from ${projectDir.absolutePath}")
-        val intent = GodotRuntimeManager.buildPreviewIntent(getApplication(), projectDir, project.name)
+        val intent = GodotRuntimeManager.buildPreviewIntent(getApplication(), projectDir, project.name).apply {
+            putExtra(GodotPreviewActivity.EXTRA_PREVIEW_ORIENTATION, _uiState.value.preferences.previewOrientation.id)
+        }
         onLaunchIntent(intent)
     }
 
@@ -1173,6 +1177,10 @@ class EditorViewModel(
 
     fun setWordWrap(wrap: Boolean) {
         viewModelScope.launch { preferencesStore.setWordWrap(wrap) }
+    }
+
+    fun setPreviewOrientation(mode: PreviewOrientationMode) {
+        viewModelScope.launch { preferencesStore.setPreviewOrientation(mode) }
     }
 
     // Modals & Snackbar

@@ -471,5 +471,6 @@ fun EditorScreen(
         onSetFontSize = { viewModel.setFontSize(it) },
         onSetShowLineNumbers = { viewModel.setShowLineNumbers(it) },
         onSetWordWrap = { viewModel.setWordWrap(it) },
+        onSetPreviewOrientation = { viewModel.setPreviewOrientation(it) },
     )
 }

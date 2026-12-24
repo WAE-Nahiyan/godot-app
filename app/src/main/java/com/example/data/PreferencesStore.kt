@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -23,6 +24,7 @@ class PreferencesStore(private val context: Context) {
         val FONT_SIZE = floatPreferencesKey("font_size_sp")
         val SHOW_LINE_NUMBERS = booleanPreferencesKey("show_line_numbers")
         val WORD_WRAP = booleanPreferencesKey("word_wrap_enabled")
+        val PREVIEW_ORIENTATION = stringPreferencesKey("preview_orientation_mode")
     }
 
     val preferencesFlow: Flow<EditorPreferences> = context.editorDataStore.data.map { prefs ->
@@ -31,6 +33,7 @@ class PreferencesStore(private val context: Context) {
             fontSizeSp = (prefs[Keys.FONT_SIZE] ?: 14f).coerceIn(10f, 24f),
             showLineNumbers = prefs[Keys.SHOW_LINE_NUMBERS] ?: true,
             wordWrap = prefs[Keys.WORD_WRAP] ?: false,
+            previewOrientation = PreviewOrientationMode.fromId(prefs[Keys.PREVIEW_ORIENTATION]),
         )
     }
 
@@ -48,5 +51,9 @@ class PreferencesStore(private val context: Context) {
 
     suspend fun setWordWrap(wrap: Boolean) {
         context.editorDataStore.edit { it[Keys.WORD_WRAP] = wrap }
+    }
+
+    suspend fun setPreviewOrientation(mode: PreviewOrientationMode) {
+        context.editorDataStore.edit { it[Keys.PREVIEW_ORIENTATION] = mode.id }
     }
 }

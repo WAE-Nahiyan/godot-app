@@ -1,6 +1,7 @@
 package com.example.godot
 
 import android.app.Activity
+import android.content.pm.ActivityInfo
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -75,6 +76,7 @@ import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
 import com.example.data.ConsoleLogEntry
 import com.example.data.LogLevel
+import com.example.data.PreviewOrientationMode
 import com.example.data.ProjectRepository
 import com.example.ui.components.PillButton
 import com.example.ui.components.PillButtonVariant
@@ -107,18 +109,59 @@ import kotlinx.coroutines.withContext
  */
 class GodotPreviewActivity : FragmentActivity(), GodotHost {
 
-    private companion object {
-        const val TAG = "GodotPreview"
-        const val STATE_PROJECT_PATH = "state_project_path"
-        const val STATE_PROJECT_NAME = "state_project_name"
-        const val STATE_RUNTIME_PACK_PATH = "state_runtime_pack_path"
-        const val STARTUP_TIMEOUT_MS = 18_000L
-        const val STOP_KILL_DELAY_MS = 150L
+    companion object {
+        const val EXTRA_PREVIEW_ORIENTATION = "extra_godot_preview_orientation"
+        private const val TAG = "GodotPreview"
+        private const val STATE_PROJECT_PATH = "state_project_path"
+        private const val STATE_PROJECT_NAME = "state_project_name"
+        private const val STATE_RUNTIME_PACK_PATH = "state_runtime_pack_path"
+        private const val STATE_PREVIEW_ORIENTATION = "state_preview_orientation"
+        private const val STARTUP_TIMEOUT_MS = 18_000L
+        private const val STOP_KILL_DELAY_MS = 150L
+
+        private val projectOrientationRegex = Regex(
+            """(?m)^\s*(?:(?:display/)?window/|screen/)?handheld/orientation\s*=\s*"?([A-Za-z0-9_]+)"?\s*$""",
+        )
+
+        internal fun parseProjectOrientation(projectGodotContent: String?): Int? {
+            if (projectGodotContent.isNullOrBlank()) return null
+            val raw = projectOrientationRegex.find(projectGodotContent)
+                ?.groupValues?.get(1)
+                ?.lowercase()
+                ?: return null
+            return when (raw) {
+                "0", "landscape" -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                "1", "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                "2", "reverse_landscape" -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                "3", "reverse_portrait" -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+                "4", "sensor_landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                "5", "sensor_portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                "6", "sensor" -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                else -> null
+            }
+        }
+
+        internal fun resolveRequestedOrientation(
+            mode: PreviewOrientationMode,
+            projectGodotContent: String? = null,
+            requestedByRuntime: Int? = null,
+        ): Int = when (mode) {
+            PreviewOrientationMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            PreviewOrientationMode.AUTO_ROTATE -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            PreviewOrientationMode.FOLLOW_PROJECT ->
+                requestedByRuntime
+                    ?: parseProjectOrientation(projectGodotContent)
+                    ?: ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
     }
 
     private var godotFragment: GodotFragment? = null
     private var projectPath: String = ""
     private var projectName: String = "Godot Preview"
+    private var previewOrientationMode: PreviewOrientationMode = PreviewOrientationMode.PORTRAIT
+    private var previousRequestedOrientation: Int? = null
+    private var projectGodotText: String? = null
+    private var loggedOrientationOverride = false
     @Volatile
     private var runtimePackPath: String? = null
 
@@ -147,15 +190,27 @@ class GodotPreviewActivity : FragmentActivity(), GodotHost {
             ?.takeIf { it.isNotBlank() }
             ?: intent?.getStringExtra(GodotRuntimeManager.EXTRA_PROJECT_NAME)
             ?: "Godot Preview"
+        previewOrientationMode = PreviewOrientationMode.fromId(
+            savedInstanceState?.getString(STATE_PREVIEW_ORIENTATION)
+                ?: intent?.getStringExtra(EXTRA_PREVIEW_ORIENTATION),
+        )
         runtimePackPath = savedInstanceState?.getString(STATE_RUNTIME_PACK_PATH)
             ?.takeIf { it.isNotBlank() }
 
-        GodotRuntimeManager.clearRunLog(this)
+        previousRequestedOrientation = super.getRequestedOrientation()
         val projectGodotFile = File(projectPath, "project.godot")
+        projectGodotText = if (projectGodotFile.isFile) {
+            runCatching { projectGodotFile.readText(Charsets.UTF_8) }.getOrNull()
+        } else {
+            null
+        }
+        applyPreviewOrientation()
+
+        GodotRuntimeManager.clearRunLog(this)
         addLog(
             LogLevel.INFO,
             "Runner",
-            "Launching '$projectName' from '$projectPath' (project.godot exists=${projectGodotFile.exists()}, bytes=${if (projectGodotFile.exists()) projectGodotFile.length() else 0})",
+            "Launching '$projectName' from '$projectPath' (project.godot exists=${projectGodotFile.exists()}, bytes=${if (projectGodotFile.exists()) projectGodotFile.length() else 0}, orientation=${previewOrientationMode.id})",
         )
         addLog(
             LogLevel.INFO,
@@ -221,8 +276,36 @@ class GodotPreviewActivity : FragmentActivity(), GodotHost {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(STATE_PROJECT_PATH, projectPath)
         outState.putString(STATE_PROJECT_NAME, projectName)
+        outState.putString(STATE_PREVIEW_ORIENTATION, previewOrientationMode.id)
         runtimePackPath?.let { outState.putString(STATE_RUNTIME_PACK_PATH, it) }
         super.onSaveInstanceState(outState)
+    }
+
+    private fun applyPreviewOrientation() {
+        val target = resolveRequestedOrientation(previewOrientationMode, projectGodotText)
+        super.setRequestedOrientation(target)
+    }
+
+    override fun setRequestedOrientation(requestedOrientation: Int) {
+        val effective = resolveRequestedOrientation(
+            mode = previewOrientationMode,
+            projectGodotContent = projectGodotText,
+            requestedByRuntime = requestedOrientation,
+        )
+        if (effective != requestedOrientation && !loggedOrientationOverride) {
+            loggedOrientationOverride = true
+            addLog(
+                LogLevel.INFO,
+                "Runner",
+                "Kept preview orientation locked (${previewOrientationMode.label}); ignored runtime orientation request ($requestedOrientation).",
+            )
+        }
+        super.setRequestedOrientation(effective)
+    }
+
+    private fun restorePreviousOrientation() {
+        val prev = previousRequestedOrientation ?: return
+        super.setRequestedOrientation(prev)
     }
 
     private fun mountGodotRuntime(savedInstanceState: Bundle?) {
@@ -418,6 +501,7 @@ class GodotPreviewActivity : FragmentActivity(), GodotHost {
     private fun stopAndReturnToEditor() {
         if (!isStopping.compareAndSet(false, true)) return
         addLog(LogLevel.INFO, "Runner", "Stopping Godot preview and returning to editor.")
+        restorePreviousOrientation()
         cleanupSubprocessAndJobs()
         finish()
         overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
@@ -425,6 +509,13 @@ class GodotPreviewActivity : FragmentActivity(), GodotHost {
         Handler(Looper.getMainLooper()).postDelayed({
             Process.killProcess(Process.myPid())
         }, STOP_KILL_DELAY_MS)
+    }
+
+    override fun onStop() {
+        if (isFinishing || isStopping.get()) {
+            restorePreviousOrientation()
+        }
+        super.onStop()
     }
 
     private fun cleanupSubprocessAndJobs() {
@@ -436,6 +527,7 @@ class GodotPreviewActivity : FragmentActivity(), GodotHost {
     }
 
     override fun onDestroy() {
+        restorePreviousOrientation()
         cleanupSubprocessAndJobs()
         super.onDestroy()
     }

@@ -135,10 +135,22 @@ data class ConsoleLogEntry(
     val message: String,
 )
 
+enum class PreviewOrientationMode(val id: String, val label: String) {
+    PORTRAIT("portrait", "Portrait"),
+    FOLLOW_PROJECT("follow_project", "Follow project"),
+    AUTO_ROTATE("auto_rotate", "Auto-rotate");
+
+    companion object {
+        fun fromId(id: String?): PreviewOrientationMode =
+            entries.firstOrNull { it.id == id } ?: PORTRAIT
+    }
+}
+
 @Immutable
 data class EditorPreferences(
     val autoSaveEnabled: Boolean = false,
     val fontSizeSp: Float = 14f,
     val showLineNumbers: Boolean = true,
     val wordWrap: Boolean = false,
+    val previewOrientation: PreviewOrientationMode = PreviewOrientationMode.PORTRAIT,
 )
