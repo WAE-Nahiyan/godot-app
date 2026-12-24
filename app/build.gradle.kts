@@ -99,6 +99,14 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
+tasks.withType<Test>().configureEach {
+  // Robolectric 4.17 accesses jdk.internal.access.SharedSecrets for FileDescriptor internals on JDK 21.
+  jvmArgs(
+    "--add-exports=java.base/jdk.internal.access=ALL-UNNAMED",
+    "--add-opens=java.base/jdk.internal.access=ALL-UNNAMED",
+  )
+}
+
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
 dependencies {

@@ -80,7 +80,7 @@ Workflow file: `.github/workflows/android-build.yml` (**Android Build**).
   - `pull_request` targeting `main` and `engine-development`
   - `workflow_dispatch` (manual runs from the Actions tab)
 - **Concurrency**: Automatically cancels in-progress runs for the same ref (`github.ref`).
-- **Gate Job (`validate`)**: Runs on `ubuntu-latest` with Temurin JDK 17 and Gradle caching (`gradle/actions/setup-gradle@v4`):
+- **Gate Job (`validate`)**: Runs on `ubuntu-latest` with Temurin JDK 21 and Gradle caching (`gradle/actions/setup-gradle@v4`):
   - `./gradlew testDebugUnitTest --stacktrace` (JVM + Robolectric tests)
   - `./gradlew lintDebug --stacktrace` (Android Lint)
   - Fails fast on test or lint errors and uploads HTML/XML reports for 7 days on failure.
