@@ -617,44 +617,36 @@ class EditorViewModel(
         }
     }
 
-    // File CRUD directly on real filesystem (supports nested relative paths)
+    // File CRUD directly on real filesystem (supports nested relative paths; classified by final segment extension)
     fun createNewFile(parentRelativePath: String, filePath: String, openAfterCreate: Boolean = true) {
-        val project = _uiState.value.project ?: return
-        viewModelScope.launch {
-            repository.createFileAtPath(project, parentRelativePath, filePath)
-                .onSuccess { node ->
-                    dismissModal()
-                    val ancestorIds = ancestorFolderIds(project.path, node.relativePath, includeSelf = false)
-                    _uiState.update { state ->
-                        state.copy(expandedFolderIds = state.expandedFolderIds + ancestorIds)
-                    }
-                    refreshProjectTree()
-                    if (openAfterCreate) openFile(node)
-                    showSnackbar("Created ${node.relativePath}", SnackbarTone.Success)
-                }
-                .onFailure { err ->
-                    val tone = if (err is com.example.data.EntryAlreadyExistsException) {
-                        SnackbarTone.Warning
-                    } else {
-                        SnackbarTone.Error
-                    }
-                    showSnackbar(err.message ?: "Failed to create file.", tone)
-                }
-        }
+        createEntry(parentRelativePath, filePath, openIfFile = openAfterCreate)
     }
 
     fun createNewFolder(parentRelativePath: String, folderPath: String) {
+        createEntry(parentRelativePath, folderPath, openIfFile = true)
+    }
+
+    private fun createEntry(parentRelativePath: String, entryPath: String, openIfFile: Boolean) {
         val project = _uiState.value.project ?: return
         viewModelScope.launch {
-            repository.createFolderAtPath(project, parentRelativePath, folderPath)
+            repository.createEntryAtPath(project, parentRelativePath, entryPath)
                 .onSuccess { node ->
                     dismissModal()
-                    val ancestorIds = ancestorFolderIds(project.path, node.relativePath, includeSelf = true)
+                    val ancestorIds = ancestorFolderIds(
+                        projectPath = project.path,
+                        relativePath = node.relativePath,
+                        includeSelf = node.isDirectory,
+                    )
                     _uiState.update { state ->
                         state.copy(expandedFolderIds = state.expandedFolderIds + ancestorIds)
                     }
                     refreshProjectTree()
-                    showSnackbar("Created folder ${node.relativePath}", SnackbarTone.Success)
+                    if (node.isDirectory) {
+                        showSnackbar("Created folder ${node.relativePath}", SnackbarTone.Success)
+                    } else {
+                        if (openIfFile && node.isTextEditable) openFile(node)
+                        showSnackbar("Created ${node.relativePath}", SnackbarTone.Success)
+                    }
                 }
                 .onFailure { err ->
                     val tone = if (err is com.example.data.EntryAlreadyExistsException) {
@@ -662,7 +654,7 @@ class EditorViewModel(
                     } else {
                         SnackbarTone.Error
                     }
-                    showSnackbar(err.message ?: "Failed to create folder.", tone)
+                    showSnackbar(err.message ?: "Failed to create entry.", tone)
                 }
         }
     }

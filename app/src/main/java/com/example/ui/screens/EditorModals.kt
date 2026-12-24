@@ -160,7 +160,6 @@ fun EditorModalsHost(
                 placeholder = "scripts/ui/ui_styles.gd",
                 initialValue = "new_script.gd",
                 parentRelativePath = modal.parentRelativePath,
-                isFolder = false,
                 existingNodes = state.project?.files.orEmpty(),
                 confirmLabel = "Create",
                 onConfirm = { onCreateFile(modal.parentRelativePath, it) },
@@ -173,10 +172,9 @@ fun EditorModalsHost(
                 title = "New Folder",
                 subtitle = if (modal.parentRelativePath.isBlank()) "Create in project root" else "Create inside ${modal.parentRelativePath}/",
                 hint = "Use / to create folders, e.g. scripts/ui/ui_styles.gd",
-                placeholder = "scripts/ui/components",
+                placeholder = "scripts/ui/screens",
                 initialValue = "scenes",
                 parentRelativePath = modal.parentRelativePath,
-                isFolder = true,
                 existingNodes = state.project?.files.orEmpty(),
                 confirmLabel = "Create",
                 onConfirm = { onCreateFolder(modal.parentRelativePath, it) },
@@ -718,7 +716,6 @@ private fun PathPromptDialog(
     placeholder: String,
     initialValue: String,
     parentRelativePath: String,
-    isFolder: Boolean,
     existingNodes: List<ProjectFileNode>,
     confirmLabel: String,
     onConfirm: (String) -> Unit,
@@ -755,7 +752,11 @@ private fun PathPromptDialog(
     val resolvedPath = validation.getOrNull()
     val errorText = validation.exceptionOrNull()?.message
 
-    val (missingChain, conflictWarning) = remember(resolvedPath, existingPaths, isFolder) {
+    val targetIsFile = remember(resolvedPath) {
+        resolvedPath != null && ProjectRepository.isFileRelativePath(resolvedPath)
+    }
+
+    val (missingChain, conflictWarning) = remember(resolvedPath, existingPaths, targetIsFile) {
         if (resolvedPath == null) {
             emptyList<String>() to null
         } else {
@@ -763,17 +764,28 @@ private fun PathPromptDialog(
             val segments = resolvedPath.split('/').filter { it.isNotEmpty() }
             val chain = mutableListOf<String>()
             var running = ""
-            val folderLimit = if (isFolder) segments.size else segments.size - 1
+            val folderLimit = if (targetIsFile) segments.size - 1 else segments.size
             for (i in 0 until folderLimit) {
                 running = if (running.isEmpty()) segments[i] else "$running/${segments[i]}"
                 if (running !in dirs) {
                     chain.add("$running/")
                 }
             }
-            if (!isFolder && segments.isNotEmpty()) {
+            if (targetIsFile && segments.isNotEmpty()) {
                 chain.add(segments.last())
             }
+            var ancestorFileConflict: String? = null
+            var ancestorRunning = ""
+            for (i in 0 until (segments.size - 1)) {
+                ancestorRunning = if (ancestorRunning.isEmpty()) segments[i] else "$ancestorRunning/${segments[i]}"
+                if (ancestorRunning in files) {
+                    ancestorFileConflict = "Cannot create inside '$ancestorRunning' — it is a file, not a folder."
+                    break
+                }
+            }
             val conflict = when {
+                ancestorFileConflict != null -> ancestorFileConflict
+                targetIsFile && resolvedPath in dirs -> "Cannot create file '$resolvedPath': a folder with that name already exists."
                 resolvedPath in files -> "Already exists as a file — will not overwrite."
                 resolvedPath in dirs -> "Folder '$resolvedPath/' already exists."
                 else -> null
@@ -818,6 +830,7 @@ private fun PathPromptDialog(
                         color = tokens.accentWarning,
                     )
                 } else if (resolvedPath != null && missingChain.isNotEmpty()) {
+                    val previewKind = if (targetIsFile) "file" else "folder"
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = tokens.surfaceSecondary,
@@ -825,7 +838,7 @@ private fun PathPromptDialog(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = "Will create: ${missingChain.joinToString(" → ")}",
+                            text = "Will create $previewKind: ${missingChain.joinToString(" → ")}",
                             fontFamily = JetBrainsMonoFontFamily,
                             style = MaterialTheme.typography.labelSmall,
                             color = tokens.accentInfo,

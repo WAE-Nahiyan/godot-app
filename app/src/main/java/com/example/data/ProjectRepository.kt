@@ -108,6 +108,33 @@ class ProjectRepository(private val context: Context) {
         }
 
         /**
+         * Classifies a single path segment as a file or folder by extension:
+         * - Has a non-empty extension (e.g. `ui_tokens.gd`, `icon.svg`, `project.godot`, `bgm.ogg`) -> file
+         * - Dotfile (e.g. `.gitignore`, `.gdignore`, `.env`) -> file
+         * - No extension (e.g. `screens`, `components`) or trailing dot -> folder
+         */
+        fun isFileSegment(segment: String): Boolean {
+            val clean = segment.trim()
+            if (clean.isEmpty() || clean == "." || clean == "..") return false
+            val lastDot = clean.lastIndexOf('.')
+            if (lastDot < 0) return false
+            if (lastDot == 0) return clean.length > 1
+            return lastDot < clean.length - 1
+        }
+
+        /**
+         * Returns true if the final segment of [relativePath] has a file extension or is a dotfile.
+         */
+        fun isFileRelativePath(relativePath: String): Boolean {
+            val lastSegment = relativePath
+                .trim()
+                .trimEnd('/', '\\')
+                .substringAfterLast('/')
+                .substringAfterLast('\\')
+            return isFileSegment(lastSegment)
+        }
+
+        /**
          * Sensible default starter content for newly created Godot files by extension.
          */
         fun defaultContentForPath(relativePath: String): String {
@@ -648,8 +675,10 @@ class ProjectRepository(private val context: Context) {
     }
 
     /**
-     * Creates a file at a relative path (e.g. `scripts/ui/ui_styles.gd`), auto-creating any missing
-     * parent directories under the active project root. Never overwrites existing files or folders.
+     * Creates a file at a relative path (e.g. `scripts/ui/ui_tokens.gd`), auto-creating any missing
+     * parent directories under the active project root. Splits into `parentDir` + `fileName`; only
+     * `parentDir` is created via `mkdirs()`, and the final segment is always written as a file.
+     * Never overwrites existing files or folders.
      */
     suspend fun createFileAtPath(
         project: ActiveProject,
@@ -659,22 +688,39 @@ class ProjectRepository(private val context: Context) {
     ): Result<ProjectFileNode> = withContext(Dispatchers.IO) {
         runCatching {
             val fullRelPath = resolveRelativeProjectPath(parentRelativePath, rawRelativePath)
+            val lastSlash = fullRelPath.lastIndexOf('/')
+            val parentRelPath = if (lastSlash >= 0) fullRelPath.substring(0, lastSlash) else ""
+            val fileName = if (lastSlash >= 0) fullRelPath.substring(lastSlash + 1) else fullRelPath
+            validateEntryName(fileName)
+
             val projectRoot = requireInsideDir(projectsRootDir, File(project.path))
+            val parentDir = if (parentRelPath.isEmpty()) {
+                projectRoot
+            } else {
+                ZipUtils.resolveInsideDir(projectRoot, parentRelPath)
+            }
             val target = ZipUtils.resolveInsideDir(projectRoot, fullRelPath)
             if (target.exists()) {
+                if (target.isDirectory) {
+                    throw EntryAlreadyExistsException(
+                        "Cannot create file '$fullRelPath': a folder with that name already exists.",
+                    )
+                }
                 throw EntryAlreadyExistsException("'$fullRelPath' already exists.")
             }
-            val parent = target.parentFile ?: throw IOException("Invalid parent directory for '$fullRelPath'.")
-            if (!parent.exists() && !parent.mkdirs()) {
+            if (!parentDir.exists() && !parentDir.mkdirs()) {
                 throw IOException("Could not create parent folders for '$fullRelPath'.")
             }
-            val content = initialContent ?: defaultContentForPath(fullRelPath)
+            if (!parentDir.isDirectory) {
+                throw EntryAlreadyExistsException("Parent path '$parentRelPath' is not a folder.")
+            }
+            val content = initialContent ?: defaultContentForPath(fileName)
             target.writeText(content, Charsets.UTF_8)
             projectRoot.setLastModified(System.currentTimeMillis())
             val canonicalRel = target.relativeTo(projectRoot).invariantSeparatorsPath
             ProjectFileNode(
                 id = target.absolutePath,
-                name = target.name,
+                name = fileName,
                 relativePath = canonicalRel,
                 isDirectory = false,
                 sizeBytes = target.length(),
@@ -683,7 +729,8 @@ class ProjectRepository(private val context: Context) {
     }
 
     /**
-     * Creates a folder (and any missing parent directories) at a relative path (e.g. `scripts/ui/components`).
+     * Creates a folder (and any missing parent directories) at a relative path (e.g. `scripts/ui/screens`).
+     * Rejects paths whose final segment has a file extension or is a dotfile.
      * Throws [EntryAlreadyExistsException] if a file or folder already exists at the resolved path.
      */
     suspend fun createFolderAtPath(
@@ -693,10 +740,17 @@ class ProjectRepository(private val context: Context) {
     ): Result<ProjectFileNode> = withContext(Dispatchers.IO) {
         runCatching {
             val fullRelPath = resolveRelativeProjectPath(parentRelativePath, rawRelativePath)
+            val folderName = fullRelPath.substringAfterLast('/')
+            if (isFileSegment(folderName)) {
+                throw IllegalArgumentException(
+                    "Cannot create folder '$fullRelPath': final segment '$folderName' has a file extension.",
+                )
+            }
             val projectRoot = requireInsideDir(projectsRootDir, File(project.path))
             val target = ZipUtils.resolveInsideDir(projectRoot, fullRelPath)
             if (target.exists()) {
-                throw EntryAlreadyExistsException("Folder '$fullRelPath' already exists.")
+                val kind = if (target.isDirectory) "Folder" else "File"
+                throw EntryAlreadyExistsException("$kind '$fullRelPath' already exists.")
             }
             if (!target.mkdirs()) {
                 throw IOException("Could not create folder '$fullRelPath'.")
@@ -709,6 +763,27 @@ class ProjectRepository(private val context: Context) {
                 relativePath = canonicalRel,
                 isDirectory = true,
             )
+        }
+    }
+
+    /**
+     * Creates a file or folder by classifying the final path segment:
+     * - Extension or dotfile (e.g. `.gd`, `.tscn`, `.json`, `.svg`, `.ogg`, `.godot`, `.gitignore`) -> file
+     * - No extension -> folder
+     */
+    suspend fun createEntryAtPath(
+        project: ActiveProject,
+        parentRelativePath: String,
+        rawRelativePath: String,
+        initialContent: String? = null,
+    ): Result<ProjectFileNode> {
+        val resolved = runCatching {
+            resolveRelativeProjectPath(parentRelativePath, rawRelativePath)
+        }.getOrElse { return Result.failure(it) }
+        return if (isFileRelativePath(resolved)) {
+            createFileAtPath(project, parentRelativePath, rawRelativePath, initialContent)
+        } else {
+            createFolderAtPath(project, parentRelativePath, rawRelativePath)
         }
     }
 
