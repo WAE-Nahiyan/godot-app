@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import org.json.JSONObject
 
 data class ProjectLaunchValidation(
     val isValid: Boolean,
@@ -38,9 +39,78 @@ class ProjectRepository(private val context: Context) {
 
     companion object {
         const val MAX_TEXT_FILE_BYTES = 2L * 1024L * 1024L // 2 MB text editor guard
+        const val MAX_PROJECT_ROOT_SCAN_DEPTH = 3
         private const val IMPORT_STAGING_PREFIX = ZipUtils.IMPORT_STAGING_PREFIX
+        private const val ROOT_METADATA_FILE = "project_roots.json"
 
         private val drivePrefixRegex = Regex("^[a-zA-Z]:.*")
+        private val rootMetadataLock = Any()
+
+        val PROJECT_SCAN_SKIP_DIRS = setOf(
+            ".git",
+            "node_modules",
+            "build",
+            "dist",
+            ".godot",
+            "__MACOSX",
+            ".idea",
+            ".vscode",
+        )
+
+        /**
+         * Scores a candidate directory containing `project.godot` so real Godot project roots
+         * rank ahead of repository wrappers when multiple matches are found.
+         */
+        fun scoreProjectRootCandidate(dir: File): Int {
+            if (!dir.exists() || !dir.isDirectory) return Int.MIN_VALUE
+            var score = 0
+            if (File(dir, "scripts").isDirectory) score += 3
+            if (File(dir, "scenes").isDirectory) score += 3
+            if (File(dir, "main.tscn").isFile) score += 4
+            if (File(dir, "icon.svg").isFile) score += 2
+            if (File(dir, "autoloads").isDirectory) score += 3
+            // Repo-wrapper signals lower a folder's score as a project root.
+            if (File(dir, ".github").isDirectory) score -= 4
+            if (File(dir, "README.md").isFile) score -= 1
+            if (File(dir, "LICENSE").isFile) score -= 1
+            return score
+        }
+
+        /**
+         * Scans [root] for `project.godot`:
+         * - If present at [root], returns `listOf("")`.
+         * - Otherwise recursively scans subdirectories up to [maxDepth], skipping noisy folders
+         *   (`.git`, `node_modules`, `build`, `dist`, `.godot`, `__MACOSX`, `.idea`, `.vscode`, and staging prefixes).
+         * - Returns relative paths sorted by smart root score descending, then alphabetically.
+         */
+        fun findGodotProjectRoots(root: File, maxDepth: Int = MAX_PROJECT_ROOT_SCAN_DEPTH): List<String> {
+            if (!root.exists() || !root.isDirectory) return emptyList()
+            if (File(root, "project.godot").isFile) return listOf("")
+
+            val matches = mutableListOf<String>()
+            fun scan(dir: File, depth: Int) {
+                if (depth >= maxDepth) return
+                val children = dir.listFiles().orEmpty()
+                    .filter {
+                        it.isDirectory &&
+                            it.name !in PROJECT_SCAN_SKIP_DIRS &&
+                            !it.name.startsWith(IMPORT_STAGING_PREFIX)
+                    }
+                    .sortedBy { it.name.lowercase() }
+                for (child in children) {
+                    if (File(child, "project.godot").isFile) {
+                        matches.add(child.relativeTo(root).invariantSeparatorsPath)
+                    } else {
+                        scan(child, depth + 1)
+                    }
+                }
+            }
+            scan(root, 0)
+            return matches.sortedWith(
+                compareByDescending<String> { scoreProjectRootCandidate(File(root, it)) }
+                    .thenBy { it.lowercase() },
+            )
+        }
 
         fun validateEntryName(rawName: String): String {
             val clean = rawName.trim()
@@ -229,6 +299,185 @@ class ProjectRepository(private val context: Context) {
             if (!exists()) mkdirs()
         }
 
+    private val rootMetadataFile: File
+        get() = File(context.filesDir, ROOT_METADATA_FILE)
+
+    private fun readRootOverrides(): MutableMap<String, String> = synchronized(rootMetadataLock) {
+        val file = rootMetadataFile
+        if (!file.exists()) return mutableMapOf()
+        return runCatching {
+            val json = JSONObject(file.readText(Charsets.UTF_8))
+            val out = mutableMapOf<String, String>()
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = json.optString(key, "").trim().trim('/')
+                if (key.isNotBlank() && value.isNotEmpty()) {
+                    out[key] = value
+                }
+            }
+            out
+        }.getOrDefault(mutableMapOf())
+    }
+
+    private fun writeRootOverrides(map: Map<String, String>) = synchronized(rootMetadataLock) {
+        val json = JSONObject()
+        map.forEach { (k, v) -> json.put(k, v) }
+        rootMetadataFile.parentFile?.mkdirs()
+        rootMetadataFile.writeText(json.toString(), Charsets.UTF_8)
+    }
+
+    private fun persistRootOverride(containerName: String, relativeRoot: String?) {
+        synchronized(rootMetadataLock) {
+            val map = readRootOverrides()
+            val clean = relativeRoot?.trim()?.trim('/')
+            if (clean.isNullOrEmpty()) {
+                map.remove(containerName)
+            } else {
+                map[containerName] = clean
+            }
+            writeRootOverrides(map)
+        }
+    }
+
+    private fun resolveContainerDir(projectPath: File): File {
+        val canonicalRoot = projectsRootDir.canonicalFile
+        var cur = requireInsideDir(canonicalRoot, projectPath)
+        while (cur.parentFile != null && cur.parentFile != canonicalRoot) {
+            cur = cur.parentFile!!
+        }
+        return cur
+    }
+
+    private fun resolveEffectiveProjectRoot(containerDir: File, overrides: Map<String, String>): Pair<File, String?> {
+        val rel = overrides[containerDir.name]?.trim()?.trim('/')
+        if (!rel.isNullOrEmpty()) {
+            val candidate = runCatching { ZipUtils.resolveInsideDir(containerDir, rel) }.getOrNull()
+            if (candidate != null && candidate.exists() && candidate.isDirectory) {
+                return candidate to rel
+            }
+        }
+        return containerDir to null
+    }
+
+    private fun canFlattenSoleChain(root: File, relativePath: String): Boolean {
+        val segments = relativePath.split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return false
+        var current = root
+        for (seg in segments) {
+            val entries = current.listFiles().orEmpty()
+                .filterNot { it.name == ".DS_Store" || it.name == "__MACOSX" }
+            if (entries.size != 1 || !entries[0].isDirectory || entries[0].name != seg) {
+                return false
+            }
+            current = entries[0]
+        }
+        return true
+    }
+
+    private fun flattenSoleWrapper(root: File, relativePath: String): Boolean {
+        val targetDir = runCatching { ZipUtils.resolveInsideDir(root, relativePath) }.getOrNull() ?: return false
+        if (!targetDir.exists() || !targetDir.isDirectory) return false
+        val parent = root.parentFile ?: return false
+        val tempDir = File(parent, "${IMPORT_STAGING_PREFIX}flatten_${System.nanoTime()}")
+        if (!targetDir.renameTo(tempDir)) return false
+        val topWrapper = File(root, relativePath.substringBefore('/'))
+        if (!topWrapper.deleteRecursively()) {
+            tempDir.renameTo(targetDir)
+            return false
+        }
+        val movedAll = tempDir.listFiles().orEmpty().all { child ->
+            val dest = File(root, child.name)
+            child.renameTo(dest) || (child.copyRecursively(dest, overwrite = true) && child.deleteRecursively())
+        }
+        if (movedAll) {
+            tempDir.deleteRecursively()
+        }
+        return movedAll
+    }
+
+    private fun finalizeImportedProject(destDir: File): ActiveProject {
+        val matches = findGodotProjectRoots(destDir, MAX_PROJECT_ROOT_SCAN_DEPTH)
+        return when {
+            matches == listOf("") -> {
+                persistRootOverride(destDir.name, null)
+                destDir.setLastModified(System.currentTimeMillis())
+                buildActiveProject(destDir, destDir, null, null, emptyList())
+            }
+            matches.size == 1 -> {
+                val relRoot = matches.first()
+                if (canFlattenSoleChain(destDir, relRoot) && flattenSoleWrapper(destDir, relRoot)) {
+                    persistRootOverride(destDir.name, null)
+                    destDir.setLastModified(System.currentTimeMillis())
+                    buildActiveProject(destDir, destDir, null, relRoot, emptyList())
+                } else {
+                    persistRootOverride(destDir.name, relRoot)
+                    val resolvedDir = ZipUtils.resolveInsideDir(destDir, relRoot)
+                    destDir.setLastModified(System.currentTimeMillis())
+                    buildActiveProject(destDir, resolvedDir, relRoot, relRoot, emptyList())
+                }
+            }
+            matches.size > 1 -> {
+                persistRootOverride(destDir.name, null)
+                destDir.setLastModified(System.currentTimeMillis())
+                buildActiveProject(destDir, destDir, null, null, matches)
+            }
+            else -> {
+                persistRootOverride(destDir.name, null)
+                destDir.setLastModified(System.currentTimeMillis())
+                buildActiveProject(destDir, destDir, null, null, emptyList())
+            }
+        }
+    }
+
+    private fun buildActiveProject(
+        containerDir: File,
+        projectRoot: File,
+        resolvedRootRelativePath: String?,
+        detectedRootName: String?,
+        candidateProjectRoots: List<String>,
+    ): ActiveProject {
+        val godotFile = File(projectRoot, "project.godot")
+        val version = if (godotFile.exists()) {
+            runCatching { CodeEditorUtils.detectGodotVersion(godotFile.readText(Charsets.UTF_8)) }.getOrNull()
+        } else {
+            null
+        }
+        val tree = scanDirectory(projectRoot, projectRoot)
+        return ActiveProject(
+            name = containerDir.name,
+            path = projectRoot.absolutePath,
+            hasProjectGodot = godotFile.exists(),
+            engineVersion = version,
+            files = tree,
+            resolvedRootRelativePath = resolvedRootRelativePath,
+            detectedRootName = detectedRootName,
+            candidateProjectRoots = candidateProjectRoots,
+        )
+    }
+
+    /**
+     * Persists a user-selected relative Godot project root inside an imported container folder
+     * and returns the reopened [ActiveProject] rooted at that directory.
+     */
+    suspend fun setProjectRoot(containerPath: String, relativeRoot: String): Result<ActiveProject> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val containerDir = resolveContainerDir(File(containerPath))
+                val safeRel = normalizeAndValidateRelativePath(relativeRoot)
+                val resolvedDir = ZipUtils.resolveInsideDir(containerDir, safeRel)
+                if (!resolvedDir.exists() || !resolvedDir.isDirectory) {
+                    throw IOException("Selected project root does not exist: $safeRel")
+                }
+                if (!File(resolvedDir, "project.godot").isFile) {
+                    throw IOException("Selected folder '$safeRel' does not contain project.godot.")
+                }
+                persistRootOverride(containerDir.name, safeRel)
+                containerDir.setLastModified(System.currentTimeMillis())
+                buildActiveProject(containerDir, resolvedDir, safeRel, safeRel, emptyList())
+            }
+        }
+
     /**
      * Instantly lists all project folders in `projects/`, sorted most recently modified first.
      * Also cleans up orphaned `.importing_*` staging directories and temp zip archives.
@@ -241,20 +490,23 @@ class ProjectRepository(private val context: Context) {
         importTempDir.listFiles().orEmpty().forEach { staleZip ->
             runCatching { staleZip.delete() }
         }
+        val overrides = readRootOverrides()
         val dirs = allEntries.filter { it.isDirectory && !it.name.startsWith(IMPORT_STAGING_PREFIX) }
-        dirs.map { dir ->
-            val godotFile = File(dir, "project.godot")
+        dirs.map { containerDir ->
+            val (effectiveRoot, relRoot) = resolveEffectiveProjectRoot(containerDir, overrides)
+            val godotFile = File(effectiveRoot, "project.godot")
             val version = if (godotFile.exists()) {
                 runCatching { CodeEditorUtils.detectGodotVersion(godotFile.readText(Charsets.UTF_8)) }.getOrNull()
             } else {
                 null
             }
             ProjectSummary(
-                name = dir.name,
-                path = dir.absolutePath,
-                lastModifiedMillis = dir.lastModified(),
+                name = containerDir.name,
+                path = effectiveRoot.absolutePath,
+                lastModifiedMillis = containerDir.lastModified(),
                 hasProjectGodot = godotFile.exists(),
                 engineVersion = version,
+                rootRelativePath = relRoot,
             )
         }.sortedByDescending { it.lastModifiedMillis }
     }
@@ -278,24 +530,18 @@ class ProjectRepository(private val context: Context) {
 
     suspend fun openProject(projectPath: String): Result<ActiveProject> = withContext(Dispatchers.IO) {
         runCatching {
-            val root = requireInsideDir(projectsRootDir, File(projectPath))
-            if (!root.exists() || !root.isDirectory) {
-                throw IOException("Project folder does not exist: ${root.name}")
+            val requested = requireInsideDir(projectsRootDir, File(projectPath))
+            if (!requested.exists() || !requested.isDirectory) {
+                throw IOException("Project folder does not exist: ${requested.name}")
             }
-            val godotFile = File(root, "project.godot")
-            val version = if (godotFile.exists()) {
-                runCatching { CodeEditorUtils.detectGodotVersion(godotFile.readText(Charsets.UTF_8)) }.getOrNull()
+            val containerDir = resolveContainerDir(requested)
+            val (effectiveRoot, relRoot) = if (requested.canonicalFile == containerDir.canonicalFile) {
+                resolveEffectiveProjectRoot(containerDir, readRootOverrides())
             } else {
-                null
+                val rel = requested.canonicalFile.relativeTo(containerDir.canonicalFile).invariantSeparatorsPath
+                requested.canonicalFile to rel
             }
-            val tree = scanDirectory(root, root)
-            ActiveProject(
-                name = root.name,
-                path = root.absolutePath,
-                hasProjectGodot = godotFile.exists(),
-                engineVersion = version,
-                files = tree,
-            )
+            buildActiveProject(containerDir, effectiveRoot, relRoot, null, emptyList())
         }
     }
 
@@ -352,6 +598,7 @@ class ProjectRepository(private val context: Context) {
                 ZipUtils.extractSafely(
                     archiveFile = archiveFile,
                     stagingDir = stagingDir,
+                    skipPredicate = ZipUtils::isImportJunkEntry,
                     checkActive = { ctx.ensureActive() },
                     onFileExtracted = { count, entryName ->
                         onProgress(ImportProgress(uniqueName, count, entryName))
@@ -366,8 +613,7 @@ class ProjectRepository(private val context: Context) {
                 throw e
             }
 
-            destDir.setLastModified(System.currentTimeMillis())
-            openProject(destDir.absolutePath).getOrThrow()
+            finalizeImportedProject(destDir)
         }
     }
 
@@ -423,8 +669,7 @@ class ProjectRepository(private val context: Context) {
                 throw e
             }
 
-            destDir.setLastModified(System.currentTimeMillis())
-            openProject(destDir.absolutePath).getOrThrow()
+            finalizeImportedProject(destDir)
         }
     }
 
@@ -460,7 +705,7 @@ class ProjectRepository(private val context: Context) {
     suspend fun renameProject(project: ProjectSummary, rawNewName: String): Result<ProjectSummary> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val src = requireInsideDir(projectsRootDir, File(project.path))
+                val src = resolveContainerDir(File(project.path))
                 if (!src.exists()) throw IOException("Project folder not found.")
                 val sanitized = rawNewName.trim()
                     .replace(Regex("[^a-zA-Z0-9._-]"), "_")
@@ -470,38 +715,52 @@ class ProjectRepository(private val context: Context) {
                 val unique = resolveUniqueProjectName(sanitized)
                 val dest = requireInsideDir(projectsRootDir, File(projectsRootDir, unique))
                 if (!src.renameTo(dest)) throw IOException("Could not rename project folder.")
+                val existingRel = readRootOverrides()[src.name]
+                persistRootOverride(src.name, null)
+                persistRootOverride(dest.name, existingRel)
+                val (effectiveRoot, relRoot) = resolveEffectiveProjectRoot(dest, readRootOverrides())
                 dest.setLastModified(System.currentTimeMillis())
-                project.copy(name = dest.name, path = dest.absolutePath, lastModifiedMillis = dest.lastModified())
+                project.copy(
+                    name = dest.name,
+                    path = effectiveRoot.absolutePath,
+                    lastModifiedMillis = dest.lastModified(),
+                    rootRelativePath = relRoot,
+                )
             }
         }
 
     suspend fun duplicateProject(project: ProjectSummary): Result<ProjectSummary> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val src = requireInsideDir(projectsRootDir, File(project.path))
+                val src = resolveContainerDir(File(project.path))
                 if (!src.exists()) throw IOException("Project folder not found.")
                 val unique = resolveUniqueProjectName("${src.name}-copy")
                 val dest = requireInsideDir(projectsRootDir, File(projectsRootDir, unique))
                 if (!src.copyRecursively(dest, overwrite = false)) {
                     throw IOException("Failed to duplicate project.")
                 }
+                val existingRel = readRootOverrides()[src.name]
+                persistRootOverride(dest.name, existingRel)
+                val (effectiveRoot, relRoot) = resolveEffectiveProjectRoot(dest, readRootOverrides())
                 dest.setLastModified(System.currentTimeMillis())
                 ProjectSummary(
                     name = dest.name,
-                    path = dest.absolutePath,
+                    path = effectiveRoot.absolutePath,
                     lastModifiedMillis = dest.lastModified(),
-                    hasProjectGodot = File(dest, "project.godot").exists(),
+                    hasProjectGodot = File(effectiveRoot, "project.godot").exists(),
                     engineVersion = project.engineVersion,
+                    rootRelativePath = relRoot,
                 )
             }
         }
 
     suspend fun deleteProject(projectPath: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val target = requireInsideDir(projectsRootDir, File(projectPath))
+            val target = resolveContainerDir(File(projectPath))
             if (target.exists() && !target.deleteRecursively()) {
                 throw IOException("Failed to delete project folder.")
             }
+            persistRootOverride(target.name, null)
         }
     }
 
@@ -868,7 +1127,7 @@ class ProjectRepository(private val context: Context) {
         for (child in srcDir.listFiles()) {
             currentCoroutineContext().ensureActive()
             val rawName = child.name ?: continue
-            if (rawName == ".git") continue
+            if (rawName in ZipUtils.IMPORT_JUNK_DIRS || rawName.startsWith(IMPORT_STAGING_PREFIX)) continue
             val safeName = validateEntryName(rawName)
             if (child.isDirectory) {
                 val sub = requireInsideDir(dstDir, File(dstDir, safeName))

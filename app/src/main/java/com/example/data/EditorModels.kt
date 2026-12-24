@@ -60,6 +60,7 @@ data class ProjectSummary(
     val lastModifiedMillis: Long,
     val hasProjectGodot: Boolean,
     val engineVersion: String? = null,
+    val rootRelativePath: String? = null,
 )
 
 @Immutable
@@ -69,6 +70,9 @@ data class ActiveProject(
     val hasProjectGodot: Boolean,
     val engineVersion: String?,
     val files: List<ProjectFileNode>,
+    val resolvedRootRelativePath: String? = null,
+    val detectedRootName: String? = null,
+    val candidateProjectRoots: List<String> = emptyList(),
 )
 
 @Immutable

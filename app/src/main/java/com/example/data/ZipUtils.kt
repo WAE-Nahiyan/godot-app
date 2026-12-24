@@ -57,6 +57,17 @@ object ZipUtils {
         return cleanSegments.joinToString("/")
     }
 
+    val IMPORT_JUNK_DIRS = setOf(
+        ".git",
+        "node_modules",
+        "__MACOSX",
+        ".DS_Store",
+        "build",
+        "dist",
+        ".idea",
+        ".vscode",
+    )
+
     /**
      * Returns true when a normalized relative path belongs to metadata/staging directories
      * that should never be imported into or exported from a Godot project.
@@ -73,15 +84,30 @@ object ZipUtils {
     }
 
     /**
+     * Stricter junk/artifact filter used when importing/extracting a wrapper or repo archive.
+     * Skips VCS/build/IDE artifacts without affecting user files already inside an existing project.
+     */
+    fun isImportJunkEntry(normalizedRelPath: String): Boolean {
+        if (normalizedRelPath.isEmpty()) return true
+        val segments = normalizedRelPath.split('/')
+        return segments.any { seg ->
+            seg in IMPORT_JUNK_DIRS || seg.startsWith(IMPORT_STAGING_PREFIX)
+        }
+    }
+
+    /**
      * Detects a single common top-level wrapper folder across all non-skipped entry paths
      * (for example, `NIGHTWIRE-Modern/` wrapping every file inside a GitHub archive).
      * Returns the wrapper folder name (without trailing `/`), or `null` if no single wrapper exists.
      */
-    fun detectCommonWrapperFolder(normalizedPaths: Collection<String>): String? {
+    fun detectCommonWrapperFolder(
+        normalizedPaths: Collection<String>,
+        skipPredicate: (String) -> Boolean = ::shouldSkipProjectEntry,
+    ): String? {
         var commonRoot: String? = null
         var sawFileOrNestedEntry = false
         for (path in normalizedPaths) {
-            if (shouldSkipProjectEntry(path)) continue
+            if (skipPredicate(path)) continue
             val slashIdx = path.indexOf('/')
             if (slashIdx == -1) {
                 // Top-level entry directly at archive root -> do not strip wrapper
@@ -139,6 +165,7 @@ object ZipUtils {
         maxEntries: Int = MAX_ZIP_ENTRIES,
         maxSingleFileBytes: Long = MAX_SINGLE_FILE_BYTES,
         maxTotalBytes: Long = MAX_TOTAL_UNCOMPRESSED_BYTES,
+        skipPredicate: (String) -> Boolean = ::shouldSkipProjectEntry,
         checkActive: () -> Unit = {},
         onFileExtracted: (copiedCount: Int, entryName: String) -> Unit = { _, _ -> },
     ): Int {
@@ -166,7 +193,7 @@ object ZipUtils {
                     throw IOException("ZIP archive contains too many entries (max $maxEntries).")
                 }
                 val normalized = validateSafeZipEntryPath(entry.name, isDirectory = entry.isDirectory)
-                if (normalized.isEmpty() || shouldSkipProjectEntry(normalized)) continue
+                if (normalized.isEmpty() || skipPredicate(normalized)) continue
                 validatedEntries.add(entry to normalized)
                 if (!entry.isDirectory) {
                     wrapperCandidates.add(normalized)
@@ -177,7 +204,7 @@ object ZipUtils {
                 throw IOException("ZIP archive contains no extractable project files.")
             }
 
-            val wrapper = detectCommonWrapperFolder(wrapperCandidates)
+            val wrapper = detectCommonWrapperFolder(wrapperCandidates, skipPredicate)
             var totalBytesWritten = 0L
             var extractedFiles = 0
             val buffer = ByteArray(16 * 1024)
@@ -185,7 +212,7 @@ object ZipUtils {
             for ((entry, normalized) in validatedEntries) {
                 checkActive()
                 val relPath = stripWrapperPrefix(normalized, wrapper)
-                if (relPath.isEmpty() || shouldSkipProjectEntry(relPath)) continue
+                if (relPath.isEmpty() || skipPredicate(relPath)) continue
 
                 val targetFile = resolveInsideDir(stagingDir, relPath)
                 if (entry.isDirectory) {

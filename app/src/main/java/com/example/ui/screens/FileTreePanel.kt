@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -74,6 +75,7 @@ fun FileTreePanel(
     onRenameNode: (ProjectFileNode) -> Unit,
     onDeleteNode: (ProjectFileNode) -> Unit,
     onRefresh: () -> Unit,
+    onOpenSearch: () -> Unit = {},
     onOpenOtherProject: () -> Unit,
     onInitTemplate: () -> Unit,
     modifier: Modifier = Modifier,
@@ -129,6 +131,15 @@ fun FileTreePanel(
                 iconSize = 18.dp,
                 onClick = { onNewFolder("") },
                 testTag = "tree_new_folder_button",
+            )
+            PillIconButton(
+                icon = Icons.Rounded.Search,
+                contentDescription = "Quick Open & Search",
+                enabled = project != null,
+                visualSize = 36.dp,
+                iconSize = 18.dp,
+                onClick = onOpenSearch,
+                testTag = "tree_search_button",
             )
             PillIconButton(
                 icon = Icons.Rounded.Refresh,

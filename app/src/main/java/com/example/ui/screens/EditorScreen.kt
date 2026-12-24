@@ -201,7 +201,7 @@ fun EditorScreen(
                                     PillIconButton(
                                         icon = Icons.Rounded.MoreVert,
                                         contentDescription = stringResource(R.string.more_options),
-                                        showBadgeDot = state.consoleLogs.any { it.level == LogLevel.ERROR },
+                                        showBadgeDot = state.lastRunErrorCount > 0,
                                         badgeColor = tokens.accentError,
                                         onClick = { overflowOpen = true },
                                         testTag = "overflow_menu_button",
@@ -227,7 +227,7 @@ fun EditorScreen(
                                                 state.project?.let { p ->
                                                     viewModel.showModal(
                                                         EditorModal.ExportOptions(
-                                                            ProjectSummary(p.name, p.path, System.currentTimeMillis(), p.hasProjectGodot, p.engineVersion),
+                                                            ProjectSummary(p.name, p.path, System.currentTimeMillis(), p.hasProjectGodot, p.engineVersion, p.resolvedRootRelativePath),
                                                         ),
                                                     )
                                                 }
@@ -242,8 +242,18 @@ fun EditorScreen(
                                             },
                                         )
                                         DropdownMenuItem(
-                                            text = { Text("Godot Console", color = tokens.textPrimary) },
-                                            leadingIcon = { Icon(Icons.Rounded.Terminal, null, tint = tokens.accentSuccess) },
+                                            text = {
+                                                val errCount = state.lastRunErrorCount
+                                                val label = if (errCount > 0) "Godot Console ($errCount)" else "Godot Console"
+                                                Text(label, color = if (errCount > 0) tokens.accentError else tokens.textPrimary)
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Rounded.Terminal,
+                                                    null,
+                                                    tint = if (state.lastRunErrorCount > 0) tokens.accentError else tokens.accentSuccess,
+                                                )
+                                            },
                                             onClick = {
                                                 overflowOpen = false
                                                 viewModel.showModal(EditorModal.Console)
@@ -281,6 +291,7 @@ fun EditorScreen(
                                         onRenameNode = { viewModel.showModal(EditorModal.RenameNode(it)) },
                                         onDeleteNode = { viewModel.showModal(EditorModal.ConfirmDeleteNode(it)) },
                                         onRefresh = { viewModel.refreshProjectTree() },
+                                        onOpenSearch = { viewModel.showModal(EditorModal.SearchProject) },
                                         onOpenOtherProject = {
                                             viewModel.setDrawerOpen(false)
                                             viewModel.showModal(EditorModal.ImportSourcePicker)
@@ -347,6 +358,7 @@ fun EditorScreen(
                                             onStepFind = { viewModel.stepFindMatch(it) },
                                             onReplaceAll = { viewModel.replaceAllInActiveTab() },
                                             onCloseFind = { viewModel.toggleFindReplace() },
+                                            onJumpToLine = { viewModel.jumpToLineInActiveTab(it) },
                                             modifier = Modifier.weight(1f),
                                         )
                                     }
@@ -438,6 +450,7 @@ fun EditorScreen(
         onImportFolder = onImportFolder,
         onShareExportZip = { proj -> viewModel.exportProject(proj, onShareIntent) },
         onSaveExportToDownloads = { proj -> viewModel.saveProjectToDownloads(proj, onCreateExportZipDocument) },
+        onSelectProjectRoot = { containerPath, rootRel -> viewModel.selectProjectRoot(containerPath, rootRel) },
         onCreateProject = { name, template -> viewModel.createNewProject(name, template) },
         onRenameProject = { proj, name -> viewModel.renameProject(proj, name) },
         onDeleteProject = { proj -> viewModel.deleteProject(proj) },
@@ -449,6 +462,11 @@ fun EditorScreen(
         onSaveAndCloseTab = { viewModel.saveTab(it, showToast = true, closeAfterSave = true) },
         onDiscardAndCloseTab = { viewModel.forceCloseTab(it) },
         onClearConsole = { viewModel.clearConsoleLogs() },
+        onDiagnosticFeedback = { cat, helpful -> viewModel.recordDiagnosticFeedback(cat, helpful) },
+        onSaveDiagnosticReport = { report, asJson -> viewModel.saveDiagnosticReportToDownloads(report, asJson) },
+        onShareDiagnosticReport = { report, asJson -> viewModel.shareDiagnosticReport(report, asJson, onShareIntent) },
+        onOpenFileAtLine = { path, line -> viewModel.openFileByPath(path, line) },
+        onSearchProjectText = { q, rx, cs -> viewModel.searchProjectText(q, rx, cs) },
         onSetAutoSave = { viewModel.setAutoSave(it) },
         onSetFontSize = { viewModel.setFontSize(it) },
         onSetShowLineNumbers = { viewModel.setShowLineNumbers(it) },

@@ -19,10 +19,18 @@ import com.example.data.ProjectSummary
 import com.example.data.ProjectTemplate
 import com.example.data.SyntaxLanguage
 import com.example.data.UndoSnapshot
+import com.example.diagnostics.ConsoleDiagnosticsEngine
+import com.example.diagnostics.DiagnosticCategory
+import com.example.diagnostics.DiagnosticReport
+import com.example.diagnostics.DiagnosticRunContext
+import com.example.diagnostics.DiagnosticStore
 import com.example.editor.CodeEditorUtils
+import com.example.editor.OfflineSmartTools
+import com.example.editor.ProjectSearchFileGroup
 import com.example.godot.GodotRuntimeManager
 import com.example.ui.components.PillSnackbarData
 import com.example.ui.components.SnackbarTone
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +38,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 sealed interface EditorModal {
@@ -38,6 +47,7 @@ sealed interface EditorModal {
     data object NewProject : EditorModal
     data object Settings : EditorModal
     data object Console : EditorModal
+    data object SearchProject : EditorModal
     data class NewFile(val parentRelativePath: String) : EditorModal
     data class NewFolder(val parentRelativePath: String) : EditorModal
     data class RenameNode(val node: ProjectFileNode) : EditorModal
@@ -45,6 +55,11 @@ sealed interface EditorModal {
     data class RenameProject(val project: ProjectSummary) : EditorModal
     data class ConfirmDeleteProject(val project: ProjectSummary) : EditorModal
     data class ExportOptions(val project: ProjectSummary) : EditorModal
+    data class PickProjectRoot(
+        val containerPath: String,
+        val projectName: String,
+        val candidates: List<String>,
+    ) : EditorModal
     data class VersionMismatchWarning(val detectedVersion: String, val embeddedVersion: String) : EditorModal
     data class UnsavedCloseTab(val tab: EditorTab) : EditorModal
 }
@@ -64,12 +79,16 @@ data class EditorUiState(
     val isDrawerOpen: Boolean = false,
     val findReplace: FindReplaceState = FindReplaceState(),
     val consoleLogs: List<ConsoleLogEntry> = emptyList(),
+    val diagnosticReports: List<DiagnosticReport> = emptyList(),
+    val feedbackWeights: Map<String, Int> = emptyMap(),
     val preferences: EditorPreferences = EditorPreferences(),
     val activeModal: EditorModal = EditorModal.None,
     val snackbar: PillSnackbarData? = null,
 ) {
     val activeTab: EditorTab? get() = tabs.firstOrNull { it.id == activeTabId }
     val hasDirtyTabs: Boolean get() = tabs.any { it.isDirty }
+    val latestDiagnosticReport: DiagnosticReport? get() = diagnosticReports.firstOrNull()
+    val lastRunErrorCount: Int get() = latestDiagnosticReport?.totalErrorCount ?: consoleLogs.count { it.level == LogLevel.ERROR }
 }
 
 class EditorViewModel(
@@ -77,6 +96,7 @@ class EditorViewModel(
 ) : AndroidViewModel(application) {
 
     val repository = ProjectRepository(application.applicationContext)
+    val diagnosticStore = DiagnosticStore(application.applicationContext)
     private val preferencesStore = PreferencesStore(application.applicationContext)
 
     private val _uiState = MutableStateFlow(EditorUiState())
@@ -86,11 +106,22 @@ class EditorViewModel(
     private var snackbarJob: Job? = null
     private var importJob: Job? = null
     private var pendingExportProject: ProjectSummary? = null
+    private var activeRunContext: DiagnosticRunContext? = null
 
     init {
         viewModelScope.launch {
             preferencesStore.preferencesFlow.collect { prefs ->
                 _uiState.update { it.copy(preferences = prefs) }
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val savedReports = diagnosticStore.loadReports()
+            val savedWeights = diagnosticStore.loadFeedbackWeights()
+            _uiState.update {
+                it.copy(
+                    diagnosticReports = if (savedReports.isNotEmpty()) savedReports else it.diagnosticReports,
+                    feedbackWeights = savedWeights,
+                )
             }
         }
         refreshProjectsList()
@@ -116,14 +147,7 @@ class EditorViewModel(
             repository.importFromZipUri(uri) { progress ->
                 _uiState.update { it.copy(importProgress = progress) }
             }.onSuccess { imported ->
-                _uiState.update { it.copy(importProgress = null) }
-                refreshProjectsList()
-                openProject(imported.path)
-                if (!imported.hasProjectGodot) {
-                    showSnackbar("Extracted '${imported.name}' (warning: missing project.godot)", SnackbarTone.Error)
-                } else {
-                    showSnackbar("Imported '${imported.name}' from ZIP", SnackbarTone.Success)
-                }
+                handleImportSuccess(imported, defaultSuccessMessage = "Imported '${imported.name}' from ZIP")
             }.onFailure { err ->
                 _uiState.update { it.copy(isLoadingProject = false, importProgress = null) }
                 if (err is kotlinx.coroutines.CancellationException) {
@@ -147,14 +171,7 @@ class EditorViewModel(
             repository.importFromSafTree(uri) { progress ->
                 _uiState.update { it.copy(importProgress = progress) }
             }.onSuccess { imported ->
-                _uiState.update { it.copy(importProgress = null) }
-                refreshProjectsList()
-                openProject(imported.path)
-                if (!imported.hasProjectGodot) {
-                    showSnackbar("Imported '${imported.name}' (warning: missing project.godot)", SnackbarTone.Error)
-                } else {
-                    showSnackbar("Imported '${imported.name}' into app storage", SnackbarTone.Success)
-                }
+                handleImportSuccess(imported, defaultSuccessMessage = "Imported '${imported.name}' into app storage")
             }.onFailure { err ->
                 _uiState.update { it.copy(isLoadingProject = false, importProgress = null) }
                 if (err is kotlinx.coroutines.CancellationException) {
@@ -163,6 +180,47 @@ class EditorViewModel(
                     showSnackbar(err.message ?: "Import failed.", SnackbarTone.Error)
                 }
             }
+        }
+    }
+
+    private fun handleImportSuccess(imported: ActiveProject, defaultSuccessMessage: String) {
+        _uiState.update { it.copy(importProgress = null) }
+        refreshProjectsList()
+        openProject(imported.path, showMissingGodotWarning = false)
+        when {
+            imported.candidateProjectRoots.size > 1 -> {
+                showModal(
+                    EditorModal.PickProjectRoot(
+                        containerPath = imported.path,
+                        projectName = imported.name,
+                        candidates = imported.candidateProjectRoots,
+                    ),
+                )
+            }
+            !imported.hasProjectGodot -> {
+                showSnackbar("No project.godot found in '${imported.name}'.", SnackbarTone.Error)
+            }
+            imported.detectedRootName != null -> {
+                showSnackbar("Project root: ${imported.detectedRootName.trimEnd('/')}/", SnackbarTone.Success)
+            }
+            else -> {
+                showSnackbar(defaultSuccessMessage, SnackbarTone.Success)
+            }
+        }
+    }
+
+    fun selectProjectRoot(containerPath: String, rootRelativePath: String) {
+        viewModelScope.launch {
+            dismissModal()
+            repository.setProjectRoot(containerPath, rootRelativePath)
+                .onSuccess { updated ->
+                    refreshProjectsList()
+                    openProject(updated.path, showMissingGodotWarning = false)
+                    showSnackbar("Project root: ${rootRelativePath.trimEnd('/')}/", SnackbarTone.Success)
+                }
+                .onFailure { err ->
+                    showSnackbar(err.message ?: "Failed to set project root.", SnackbarTone.Error)
+                }
         }
     }
 
@@ -188,7 +246,7 @@ class EditorViewModel(
         }
     }
 
-    fun openProject(projectPath: String) {
+    fun openProject(projectPath: String, showMissingGodotWarning: Boolean = true) {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingProject = true) }
             repository.openProject(projectPath)
@@ -212,8 +270,8 @@ class EditorViewModel(
                     if (firstFile != null) {
                         openFile(firstFile)
                     }
-                    if (!project.hasProjectGodot) {
-                        showSnackbar("Warning: project.godot not found in '${project.name}'.", SnackbarTone.Error)
+                    if (showMissingGodotWarning && !project.hasProjectGodot) {
+                        showSnackbar("No project.godot found in '${project.name}'.", SnackbarTone.Error)
                     }
                 }
                 .onFailure { err ->
@@ -454,6 +512,104 @@ class EditorViewModel(
                     showSnackbar(err.message ?: "Unable to read ${node.name}.", SnackbarTone.Error)
                 }
         }
+    }
+
+    fun openFileByPath(filePathOrRelative: String, lineNumber: Int = 1) {
+        val project = _uiState.value.project ?: return
+        dismissModal()
+        val clean = filePathOrRelative.trim().removePrefix("res://")
+        val targetFile = if (File(clean).isAbsolute) File(clean) else File(project.path, clean)
+        val matchedNode = repository.flattenFiles(project.files).firstOrNull {
+            it.id == targetFile.absolutePath || it.relativePath == clean
+        } ?: if (targetFile.isFile) {
+            val rel = runCatching {
+                targetFile.canonicalFile.relativeTo(File(project.path).canonicalFile).invariantSeparatorsPath
+            }.getOrNull() ?: clean
+            ProjectFileNode(
+                id = targetFile.absolutePath,
+                name = targetFile.name,
+                relativePath = rel,
+                isDirectory = false,
+                sizeBytes = targetFile.length(),
+            )
+        } else {
+            showSnackbar("File not found: $clean", SnackbarTone.Warning)
+            return
+        }
+
+        val existing = _uiState.value.tabs.firstOrNull { it.id == matchedNode.id }
+        if (existing != null) {
+            val offset = OfflineSmartTools.offsetForLine(existing.content, lineNumber)
+            _uiState.update { state ->
+                state.copy(
+                    activeTabId = existing.id,
+                    isDrawerOpen = false,
+                    tabs = state.tabs.map {
+                        if (it.id == existing.id) it.copy(cursorIndex = offset, selectionEnd = offset) else it
+                    },
+                )
+            }
+            return
+        }
+
+        if (!matchedNode.isTextEditable) {
+            showSnackbar("Binary file '${matchedNode.name}' cannot be edited as text.", SnackbarTone.Info)
+            return
+        }
+
+        viewModelScope.launch {
+            repository.readFileText(matchedNode.id)
+                .onSuccess { content ->
+                    val offset = OfflineSmartTools.offsetForLine(content, lineNumber)
+                    val newTab = EditorTab(
+                        id = matchedNode.id,
+                        name = matchedNode.name,
+                        relativePath = matchedNode.relativePath,
+                        content = content,
+                        savedContent = content,
+                        cursorIndex = offset,
+                        selectionEnd = offset,
+                        language = matchedNode.language,
+                    )
+                    _uiState.update { state ->
+                        state.copy(
+                            tabs = state.tabs + newTab,
+                            activeTabId = newTab.id,
+                            isDrawerOpen = false,
+                        )
+                    }
+                    refreshFindMatches()
+                }
+                .onFailure { err ->
+                    showSnackbar(err.message ?: "Unable to read ${matchedNode.name}.", SnackbarTone.Error)
+                }
+        }
+    }
+
+    fun jumpToLineInActiveTab(lineNumber: Int) {
+        val active = _uiState.value.activeTab ?: return
+        val offset = OfflineSmartTools.offsetForLine(active.content, lineNumber)
+        _uiState.update { state ->
+            state.copy(
+                tabs = state.tabs.map {
+                    if (it.id == active.id) it.copy(cursorIndex = offset, selectionEnd = offset) else it
+                },
+            )
+        }
+    }
+
+    suspend fun searchProjectText(
+        query: String,
+        useRegex: Boolean,
+        caseSensitive: Boolean,
+    ): Pair<List<ProjectSearchFileGroup>, String?> = withContext(Dispatchers.IO) {
+        val project = _uiState.value.project ?: return@withContext emptyList<ProjectSearchFileGroup>() to null
+        OfflineSmartTools.searchProjectFiles(
+            projectRoot = File(project.path),
+            query = query,
+            useRegex = useRegex,
+            caseSensitive = caseSensitive,
+        )
     }
 
     fun selectTab(tabId: String) {
@@ -885,6 +1041,26 @@ class EditorViewModel(
 
     private fun startPreviewActivity(project: ActiveProject, onLaunchIntent: (Intent) -> Unit) {
         val projectDir = File(project.path)
+        val godotFile = File(projectDir, "project.godot")
+        val godotText = if (godotFile.isFile) runCatching { godotFile.readText(Charsets.UTF_8) }.getOrNull() else null
+        val pckFile = GodotRuntimeManager.runtimePackFile(getApplication(), project.name)
+        val cmdLine = runCatching {
+            GodotRuntimeManager.buildCommandLine(projectDir.absolutePath, pckFile.absolutePath).joinToString(" ")
+        }.getOrNull()
+        val now = System.currentTimeMillis()
+        activeRunContext = DiagnosticRunContext(
+            runId = "run_$now",
+            timestampMillis = now,
+            projectName = project.name,
+            projectRootPath = projectDir.absolutePath,
+            hasProjectGodot = godotFile.isFile,
+            hasMainScene = godotText?.let { CodeEditorUtils.parseMainScenePath(it) != null } ?: false,
+            hasGodotCache = File(projectDir, ".godot").isDirectory,
+            pckPath = pckFile.absolutePath,
+            pckSizeBytes = if (pckFile.isFile) pckFile.length() else null,
+            commandLine = cmdLine,
+            activeTabPath = _uiState.value.activeTab?.relativePath,
+        )
         _uiState.update { it.copy(isPreparingPreview = false, isPreviewRunning = true) }
         appendConsoleLog(LogLevel.INFO, "Runner", "Launching '${project.name}' from ${projectDir.absolutePath}")
         val intent = GodotRuntimeManager.buildPreviewIntent(getApplication(), projectDir, project.name)
@@ -893,12 +1069,73 @@ class EditorViewModel(
 
     fun onReturnedFromPreview() {
         _uiState.update { it.copy(isPreviewRunning = false) }
+        val capturedContext = activeRunContext
         viewModelScope.launch {
             val persisted = GodotRuntimeManager.readPersistedLogs(getApplication())
-            if (persisted.isNotEmpty()) {
-                _uiState.update { it.copy(consoleLogs = persisted) }
+            val logsToAnalyze = if (persisted.isNotEmpty()) persisted else _uiState.value.consoleLogs
+            if (logsToAnalyze.isNotEmpty()) {
+                val report = withContext(Dispatchers.IO) {
+                    val weights = diagnosticStore.loadFeedbackWeights()
+                    val refreshedContext = capturedContext?.let { ctx ->
+                        val pck = ctx.pckPath?.let { File(it) }
+                        ctx.copy(pckSizeBytes = if (pck != null && pck.isFile) pck.length() else ctx.pckSizeBytes)
+                    }
+                    val built = ConsoleDiagnosticsEngine.analyze(logsToAnalyze, refreshedContext, weights)
+                    diagnosticStore.saveReport(built)
+                    built
+                }
+                val allReports = withContext(Dispatchers.IO) { diagnosticStore.loadReports() }
+                _uiState.update {
+                    it.copy(
+                        consoleLogs = if (persisted.isNotEmpty()) persisted else it.consoleLogs,
+                        diagnosticReports = allReports.ifEmpty { listOf(report) },
+                    )
+                }
             }
         }
+    }
+
+    fun recordDiagnosticFeedback(category: DiagnosticCategory, helpful: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            diagnosticStore.recordFeedback(category, helpful)
+            val weights = diagnosticStore.loadFeedbackWeights()
+            val logs = _uiState.value.consoleLogs
+            if (logs.isNotEmpty()) {
+                val ctx = _uiState.value.latestDiagnosticReport?.context ?: activeRunContext
+                val rebuilt = ConsoleDiagnosticsEngine.analyze(logs, ctx, weights)
+                diagnosticStore.saveReport(rebuilt)
+                val allReports = diagnosticStore.loadReports()
+                _uiState.update { it.copy(diagnosticReports = allReports, feedbackWeights = weights) }
+            } else {
+                _uiState.update { it.copy(feedbackWeights = weights) }
+            }
+        }
+        showSnackbar(
+            if (helpful) "Marked diagnostic as helpful (saved locally)" else "Marked diagnostic as wrong (saved locally)",
+            SnackbarTone.Info,
+        )
+    }
+
+    fun saveDiagnosticReportToDownloads(report: DiagnosticReport, asJson: Boolean) {
+        viewModelScope.launch {
+            diagnosticStore.saveReportToDownloads(report, asJson)
+                .onSuccess { path -> showSnackbar("Saved $path", SnackbarTone.Success) }
+                .onFailure { err -> showSnackbar(err.message ?: "Failed to export diagnostic report.", SnackbarTone.Error) }
+        }
+    }
+
+    fun shareDiagnosticReport(report: DiagnosticReport, asJson: Boolean, onShareIntent: (Intent) -> Unit) {
+        val text = if (asJson) {
+            ConsoleDiagnosticsEngine.toJson(report).toString(2)
+        } else {
+            ConsoleDiagnosticsEngine.toPlainText(report)
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Diagnostic Report · ${report.runId}")
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        onShareIntent(Intent.createChooser(intent, "Share Diagnostic Report"))
     }
 
     fun stopPreviewFallback() {

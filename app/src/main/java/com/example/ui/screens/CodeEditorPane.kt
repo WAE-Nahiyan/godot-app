@@ -37,7 +37,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,7 +58,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.EditorTab
 import com.example.data.FindReplaceState
+import com.example.data.SyntaxLanguage
 import com.example.editor.CodeEditorUtils
+import com.example.editor.OfflineSmartTools
 import com.example.editor.SyntaxHighlighter
 import com.example.ui.components.PillButton
 import com.example.ui.components.PillButtonVariant
@@ -75,6 +80,7 @@ fun CodeEditorPane(
     onStepFind: (Int) -> Unit,
     onReplaceAll: () -> Unit,
     onCloseFind: () -> Unit,
+    onJumpToLine: (Int) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val tokens = GDScriptPadTheme.tokens
@@ -97,6 +103,18 @@ fun CodeEditorPane(
     }
     val bracketPair = remember(tab.content, tab.cursorIndex) {
         CodeEditorUtils.findMatchingBracket(tab.content, tab.cursorIndex)
+    }
+    val diagnostics = remember(tab.language, tab.content) {
+        if (tab.language == SyntaxLanguage.GDSCRIPT) OfflineSmartTools.analyzeGdScript(tab.content)
+        else emptyList()
+    }
+    var diagnosticsExpanded by remember { mutableStateOf(false) }
+    val snippetSuggestions = remember(tab.language, tab.content, tab.cursorIndex) {
+        if (tab.language == SyntaxLanguage.GDSCRIPT) {
+            OfflineSmartTools.suggestGdScriptSnippets(tab.content, tab.cursorIndex)
+        } else {
+            emptyList()
+        }
     }
 
     val gutterText = remember(lineCount, cursorLine, tokens.accentPrimary, tokens.textSecondary) {
@@ -236,6 +254,98 @@ fun CodeEditorPane(
                         .padding(bottom = 12.dp)
                         .testTag("code_editor_input"),
                 )
+            }
+        }
+
+        // Collapsible lightweight GDScript diagnostics bar
+        if (diagnostics.isNotEmpty()) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(14.dp),
+                color = tokens.accentWarning.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, tokens.accentWarning.copy(alpha = 0.4f)),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { diagnosticsExpanded = !diagnosticsExpanded },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "${diagnostics.size} warning${if (diagnostics.size == 1) "" else "s"}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = tokens.accentWarning,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = if (diagnosticsExpanded) "Hide" else "Show",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.textSecondary,
+                        )
+                    }
+                    AnimatedVisibility(visible = diagnosticsExpanded) {
+                        Column(
+                            modifier = Modifier.padding(top = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            diagnostics.forEach { diag ->
+                                Text(
+                                    text = "L${diag.lineNumber}: ${diag.message}",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.textPrimary,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onJumpToLine(diag.lineNumber) }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rule-based GDScript snippet & block-close suggestion chips
+        if (snippetSuggestions.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(tokens.bgBase)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                snippetSuggestions.forEach { suggestion ->
+                    Surface(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                val start = suggestion.replaceStart.coerceIn(0, tab.content.length)
+                                val end = suggestion.replaceEnd.coerceIn(start, tab.content.length)
+                                val nextText = tab.content.substring(0, start) + suggestion.insertText + tab.content.substring(end)
+                                val nextCursor = start + suggestion.insertText.length
+                                onTextChanged(nextText, nextCursor, nextCursor)
+                            },
+                        shape = RoundedCornerShape(50),
+                        color = tokens.accentInfo.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, tokens.accentInfo.copy(alpha = 0.5f)),
+                    ) {
+                        Text(
+                            text = suggestion.label,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = tokens.accentInfo,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
+                }
             }
         }
 
