@@ -88,8 +88,8 @@ Workflow file: `.github/workflows/android-build.yml` (**Android Build**).
   - Uses the committed Gradle wrapper (`gradlew`, `gradle/wrapper/*` are already present in the repo).
   - Resolves `org.godotengine:godot:4.4.1.stable` from Maven Central (no local `app/libs/*.aar` vendored).
   - Restores `debug.keystore` from `debug.keystore.base64` (or generates a fresh throwaway debug keystore with `keytool` if absent) so no GitHub Secrets are required.
-  - Builds `./gradlew assembleDebug --stacktrace`, verifies the APK exists and is `>= 1 MB`, prints its **SHA-256** checksum and bundled native **ABIs**.
-- **Downloading the APK**: Open the completed workflow run under **GitHub → Actions → Android Build**, scroll to **Artifacts**, and download **`GDScript-Pad-Android-preview`** (retained for **14 days**).
+  - Builds `./gradlew assembleDebug -PtargetAbis=arm64-v8a --stacktrace` (keeping the default multi-ABI build intact for x86_64 emulators), verifies the APK exists and is `>= 1 MB`, prints its **SHA-256** checksum and bundled native **ABIs** (`arm64-v8a` only, **~94 MB** vs ~337 MB universal).
+- **Downloading the APK**: Open the completed workflow run under **GitHub → Actions → Android Build**, scroll to **Artifacts**, and download **`GDScript-Pad-Android-preview`** (retained for **7 days** to stay well under the 500 MB Free-tier storage cap).
 - **Signing Note**: Release signing is intentionally **not** configured yet; CI produces a **debug-signed preview APK only** (no secrets, no Play Store upload, no Firebase/App Distribution).
 
 

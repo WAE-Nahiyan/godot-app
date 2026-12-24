@@ -20,6 +20,16 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val targetAbis = providers.gradleProperty("targetAbis").orNull
+      ?.split(',')
+      ?.map { it.trim() }
+      ?.filter { it.isNotEmpty() }
+    if (!targetAbis.isNullOrEmpty()) {
+      ndk {
+        abiFilters += targetAbis
+      }
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
