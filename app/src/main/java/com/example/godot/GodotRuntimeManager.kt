@@ -35,6 +35,48 @@ object GodotRuntimeManager {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
     }
 
+    fun runtimePackFile(context: Context, projectName: String): File {
+        val safeName = projectName
+            .trim()
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .trim('_', '.')
+            .ifBlank { "project" }
+        val dir = File(context.cacheDir, "godot_runtime").apply {
+            if (!exists()) mkdirs()
+        }
+        return File(dir, "$safeName.pck")
+    }
+
+    /**
+     * Builds the command-line arguments passed to `GodotHost#getCommandLine()`.
+     *
+     * Prefers `--main-pack <absPathToPck>` because the official `org.godotengine:godot:4.4.1.stable`
+     * AAR is a `template_release` build whose default `res://` loader targets APK `assets/`.
+     * Falls back to `--path <absProjectDir>` only when no `.pck` path is supplied.
+     */
+    fun buildCommandLine(projectPath: String, mainPackPath: String?): List<String> {
+        val args = mutableListOf<String>()
+        val cleanPack = mainPackPath?.trim().orEmpty()
+        val cleanProject = projectPath.trim()
+        when {
+            cleanPack.isNotEmpty() -> {
+                args.add("--main-pack")
+                args.add(cleanPack)
+            }
+            cleanProject.isNotEmpty() -> {
+                args.add("--path")
+                args.add(cleanProject)
+            }
+            else -> {
+                throw IllegalStateException("Cannot launch Godot without a valid project path or --main-pack file.")
+            }
+        }
+        args.add("--rendering-method")
+        args.add("gl_compatibility")
+        args.add("--verbose")
+        return args
+    }
+
     fun buildShareZipIntent(context: Context, zipFile: File, projectName: String): Intent {
         val uri = FileProvider.getUriForFile(
             context,

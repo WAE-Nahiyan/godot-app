@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -94,8 +95,10 @@ import org.godotengine.godot.Godot
 import org.godotengine.godot.GodotFragment
 import org.godotengine.godot.GodotHost
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.withContext
 
 /**
  * Full-screen embedded Godot runtime host running in an isolated `:godot` process.
@@ -105,6 +108,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 class GodotPreviewActivity : FragmentActivity(), GodotHost {
 
     private companion object {
+        const val TAG = "GodotPreview"
+        const val STATE_PROJECT_PATH = "state_project_path"
+        const val STATE_PROJECT_NAME = "state_project_name"
+        const val STATE_RUNTIME_PACK_PATH = "state_runtime_pack_path"
         const val STARTUP_TIMEOUT_MS = 18_000L
         const val STOP_KILL_DELAY_MS = 150L
     }
@@ -112,6 +119,8 @@ class GodotPreviewActivity : FragmentActivity(), GodotHost {
     private var godotFragment: GodotFragment? = null
     private var projectPath: String = ""
     private var projectName: String = "Godot Preview"
+    @Volatile
+    private var runtimePackPath: String? = null
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var logJob: Job? = null
@@ -131,15 +140,27 @@ class GodotPreviewActivity : FragmentActivity(), GodotHost {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        projectPath = intent?.getStringExtra(GodotRuntimeManager.EXTRA_PROJECT_PATH).orEmpty()
-        projectName = intent?.getStringExtra(GodotRuntimeManager.EXTRA_PROJECT_NAME) ?: "Godot Preview"
+        projectPath = savedInstanceState?.getString(STATE_PROJECT_PATH)
+            ?.takeIf { it.isNotBlank() }
+            ?: intent?.getStringExtra(GodotRuntimeManager.EXTRA_PROJECT_PATH).orEmpty()
+        projectName = savedInstanceState?.getString(STATE_PROJECT_NAME)
+            ?.takeIf { it.isNotBlank() }
+            ?: intent?.getStringExtra(GodotRuntimeManager.EXTRA_PROJECT_NAME)
+            ?: "Godot Preview"
+        runtimePackPath = savedInstanceState?.getString(STATE_RUNTIME_PACK_PATH)
+            ?.takeIf { it.isNotBlank() }
 
         GodotRuntimeManager.clearRunLog(this)
-        addLog(LogLevel.INFO, "Runner", "Launching '$projectName' from $projectPath")
+        val projectGodotFile = File(projectPath, "project.godot")
         addLog(
             LogLevel.INFO,
             "Runner",
-            "Embedded AAR: ${GodotRuntimeManager.EMBEDDED_GODOT_AAR_COORDINATE} (renderer forced to gl_compatibility)",
+            "Launching '$projectName' from '$projectPath' (project.godot exists=${projectGodotFile.exists()}, bytes=${if (projectGodotFile.exists()) projectGodotFile.length() else 0})",
+        )
+        addLog(
+            LogLevel.INFO,
+            "Runner",
+            "Embedded AAR: ${GodotRuntimeManager.EMBEDDED_GODOT_AAR_COORDINATE} (template_release; renderer forced to gl_compatibility)",
         )
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -197,6 +218,13 @@ class GodotPreviewActivity : FragmentActivity(), GodotHost {
         mountGodotRuntime(savedInstanceState)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString(STATE_PROJECT_PATH, projectPath)
+        outState.putString(STATE_PROJECT_NAME, projectName)
+        runtimePackPath?.let { outState.putString(STATE_RUNTIME_PACK_PATH, it) }
+        super.onSaveInstanceState(outState)
+    }
+
     private fun mountGodotRuntime(savedInstanceState: Bundle?) {
         val validation = ProjectRepository.validateProjectForLaunch(projectPath)
         if (!validation.isValid) {
@@ -219,6 +247,53 @@ class GodotPreviewActivity : FragmentActivity(), GodotHost {
         validation.mainScenePath?.let { scene ->
             addLog(LogLevel.INFO, "Runner", "Verified main scene: $scene")
         }
+
+        if (savedInstanceState != null && !runtimePackPath.isNullOrBlank() && File(runtimePackPath!!).exists()) {
+            addLog(LogLevel.INFO, "Runner", "Reusing runtime PCK: $runtimePackPath")
+            attachGodotFragment(savedInstanceState)
+            return
+        }
+
+        scope.launch {
+            addLog(LogLevel.INFO, "Runner", "Packing project directory into Godot 4.4.1 PCK v2…")
+            val packResult = runCatching {
+                val targetPck = GodotRuntimeManager.runtimePackFile(this@GodotPreviewActivity, projectName)
+                GodotPckPacker.packProjectDirectory(
+                    projectDir = File(projectPath),
+                    outputPckFile = targetPck,
+                )
+            }
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed || isStopping.get()) return@withContext
+                packResult.onSuccess { packed ->
+                    runtimePackPath = packed.pckFile.absolutePath
+                    addLog(
+                        LogLevel.INFO,
+                        "Runner",
+                        "Packed runtime PCK: ${packed.pckFile.absolutePath} (files=${packed.fileCount}, bytes=${packed.totalBytes})",
+                    )
+                    attachGodotFragment(null)
+                }.onFailure { err ->
+                    val msg = "Failed to package project for Godot runtime: ${err.message ?: err.javaClass.simpleName}"
+                    isLoadingFlow.value = false
+                    errorMessageFlow.value = msg
+                    addLog(LogLevel.ERROR, "Runner", msg)
+                }
+            }
+        }
+    }
+
+    private fun attachGodotFragment(savedInstanceState: Bundle?) {
+        val plannedArgs = runCatching {
+            GodotRuntimeManager.buildCommandLine(projectPath, runtimePackPath)
+        }.getOrElse { err ->
+            val msg = err.message ?: "Unable to build Godot launch arguments."
+            isLoadingFlow.value = false
+            errorMessageFlow.value = msg
+            addLog(LogLevel.ERROR, "Runner", msg)
+            return
+        }
+        addLog(LogLevel.INFO, "Runner", "Planned Godot args: $plannedArgs")
 
         startInitTimeout()
 
@@ -261,14 +336,9 @@ class GodotPreviewActivity : FragmentActivity(), GodotHost {
     override fun getGodot(): Godot? = godotFragment?.godot
 
     override fun getCommandLine(): List<String> {
-        val args = mutableListOf<String>()
-        if (projectPath.isNotBlank()) {
-            args.add("--path")
-            args.add(projectPath)
-        }
-        args.add("--rendering-method")
-        args.add("gl_compatibility")
-        args.add("--verbose")
+        val args = GodotRuntimeManager.buildCommandLine(projectPath, runtimePackPath)
+        Log.i(TAG, "GodotHost.getCommandLine(): $args")
+        addLog(LogLevel.INFO, "Runner", "GodotHost.getCommandLine(): $args")
         return args
     }
 
@@ -301,7 +371,14 @@ class GodotPreviewActivity : FragmentActivity(), GodotHost {
                                 line.contains("W/") || line.contains("WARNING", ignoreCase = true) -> LogLevel.WARNING
                                 else -> LogLevel.STDOUT
                             }
-                            addLog(level, "Godot", line.trim().take(240))
+                            val trimmed = line.trim().take(240)
+                            addLog(level, "Godot", trimmed)
+                            if (isLoadingFlow.value && errorMessageFlow.value == null && isFatalStartupError(trimmed)) {
+                                timeoutJob?.cancel()
+                                startupTimedOutFlow.value = false
+                                isLoadingFlow.value = false
+                                errorMessageFlow.value = trimmed
+                            }
                         }
                     }
                 }
@@ -314,7 +391,20 @@ class GodotPreviewActivity : FragmentActivity(), GodotHost {
         }
     }
 
+    private fun isFatalStartupError(line: String): Boolean =
+        line.contains("Couldn't load project data", ignoreCase = true) ||
+            line.contains("Invalid project path specified", ignoreCase = true) ||
+            line.contains("Unable to setup the Godot engine", ignoreCase = true) ||
+            line.contains("Pack created with a newer version", ignoreCase = true) ||
+            line.contains("Pack version unsupported", ignoreCase = true) ||
+            line.contains("Engine initialization failed", ignoreCase = true)
+
     private fun addLog(level: LogLevel, tag: String, message: String) {
+        if (level == LogLevel.ERROR) {
+            Log.e(TAG, "[$tag] $message")
+        } else {
+            Log.i(TAG, "[$tag] $message")
+        }
         val entry = ConsoleLogEntry(
             timestamp = GodotRuntimeManager.currentTimestamp(),
             level = level,
@@ -484,12 +574,20 @@ private fun GodotPreviewOverlay(
                             color = tokens.textSecondary,
                         )
                         Spacer(Modifier.height(20.dp))
-                        PillButton(
-                            text = "Back to Editor",
-                            icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                            variant = PillButtonVariant.Primary,
-                            onClick = onBackToEditor,
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PillButton(
+                                text = "Console",
+                                icon = Icons.Rounded.Terminal,
+                                variant = PillButtonVariant.Secondary,
+                                onClick = { consoleExpanded = true },
+                            )
+                            PillButton(
+                                text = "Back to Editor",
+                                icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                                variant = PillButtonVariant.Primary,
+                                onClick = onBackToEditor,
+                            )
+                        }
                     }
                 }
             }
