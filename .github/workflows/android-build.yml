@@ -1,0 +1,139 @@
+name: Android Build
+
+on:
+  push:
+    branches:
+      - main
+      - engine-development
+  pull_request:
+    branches:
+      - main
+      - engine-development
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate (Unit Tests & Lint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Set up Gradle (with caching)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Run unit and Robolectric tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Run Android lint
+        run: ./gradlew lintDebug --stacktrace
+
+      - name: Upload test and lint reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GDScript-Pad-validation-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest/
+            app/build/reports/lint-results-debug.*
+          retention-days: 7
+          if-no-files-found: ignore
+
+  build-preview:
+    name: Build Debug Preview APK
+    needs: validate
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Set up Gradle (with caching)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: true
+
+      - name: Prepare debug keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 --decode debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -noprompt \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+
+      - name: Build debug APK
+        # Embedded Godot AAR (org.godotengine:godot:4.4.1.stable) is resolved from Maven Central
+        # via gradle/libs.versions.toml (not stored in app/libs/).
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Verify APK, size, SHA-256, and ABIs
+        shell: bash
+        run: |
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/debug/*.apk)
+          if [ ${#apks[@]} -eq 0 ]; then
+            echo "::error::No debug APK found in app/build/outputs/apk/debug/"
+            exit 1
+          fi
+          for apk in "${apks[@]}"; do
+            size_bytes=$(stat -c%s "$apk")
+            size_mb=$(awk "BEGIN { printf \"%.2f\", $size_bytes / 1048576 }")
+            echo "APK: $apk (${size_bytes} bytes / ${size_mb} MB)"
+            if [ "$size_bytes" -lt 1048576 ]; then
+              echo "::error::APK $apk is unexpectedly small (< 1 MB)"
+              exit 1
+            fi
+            echo "SHA-256:"
+            sha256sum "$apk"
+            echo "Native ABIs bundled:"
+            abis=$(unzip -Z1 "$apk" | awk -F/ '/^lib\/[^/]+\// { print $2 }' | sort -u)
+            if [ -n "$abis" ]; then
+              echo "$abis"
+            else
+              echo "(none)"
+            fi
+          done
+
+      - name: Upload debug preview APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GDScript-Pad-Android-preview
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+          if-no-files-found: error

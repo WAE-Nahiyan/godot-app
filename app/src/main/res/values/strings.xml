@@ -1,0 +1,33 @@
+<resources>
+    <string name="app_name">GDScript Pad</string>
+    <string name="open_project">Open Project</string>
+    <string name="new_template">Starter Template</string>
+    <string name="toggle_file_tree">Toggle file tree</string>
+    <string name="save_file">Save file</string>
+    <string name="run_project">Run</string>
+    <string name="stop_project">Stop</string>
+    <string name="more_options">More options</string>
+    <string name="back_to_editor">Editor</string>
+    <string name="console_title">Godot Console</string>
+    <string name="undo_action">Undo</string>
+    <string name="redo_action">Redo</string>
+    <string name="find_replace">Find</string>
+    <string name="quick_open">Quick Open</string>
+    <string name="project_search">Search Project</string>
+    <string name="auto_save">Auto-save</string>
+    <string name="font_size">Font size</string>
+    <string name="empty_state_title">No project open</string>
+    <string name="empty_state_subtitle">Pick a local Godot project folder with project.godot, or spin up a clean starter project directly on-device.</string>
+    <string name="empty_state_badge">Godot 4 · SAF Zero-Permission</string>
+    <string name="preview_preparing">Preparing Godot runtime…</string>
+    <string name="preview_syncing">Syncing project files to sandbox</string>
+    <string name="preview_error_title">Runtime failed to launch</string>
+    <string name="unsaved_changes_title">Unsaved changes</string>
+    <string name="discard">Discard</string>
+    <string name="cancel">Cancel</string>
+    <string name="save">Save</string>
+    <string name="create">Create</string>
+    <string name="rename">Rename</string>
+    <string name="delete">Delete</string>
+    <string name="close_tab">Close tab</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "GDScript Pad",
+  "description": "Lightweight native Android code editor to open, edit, and live-preview Godot Engine projects locally on-device.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
