@@ -39,10 +39,12 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,6 +56,7 @@ import com.example.data.ConsoleLogEntry
 import com.example.data.EditorPreferences
 import com.example.data.LogLevel
 import com.example.data.ProjectFileNode
+import com.example.data.ProjectRepository
 import com.example.data.ProjectSummary
 import com.example.data.ProjectTemplate
 import com.example.ui.components.PillButton
@@ -150,10 +153,15 @@ fun EditorModalsHost(
         }
 
         is EditorModal.NewFile -> {
-            TextPromptDialog(
+            PathPromptDialog(
                 title = "New File",
-                subtitle = if (modal.parentRelativePath.isBlank()) "Create in project root" else "Create inside ${modal.parentRelativePath}",
+                subtitle = if (modal.parentRelativePath.isBlank()) "Create in project root" else "Create inside ${modal.parentRelativePath}/",
+                hint = "Use / to create folders, e.g. scripts/ui/ui_styles.gd",
+                placeholder = "scripts/ui/ui_styles.gd",
                 initialValue = "new_script.gd",
+                parentRelativePath = modal.parentRelativePath,
+                isFolder = false,
+                existingNodes = state.project?.files.orEmpty(),
                 confirmLabel = "Create",
                 onConfirm = { onCreateFile(modal.parentRelativePath, it) },
                 onDismiss = onDismiss,
@@ -161,10 +169,15 @@ fun EditorModalsHost(
         }
 
         is EditorModal.NewFolder -> {
-            TextPromptDialog(
+            PathPromptDialog(
                 title = "New Folder",
-                subtitle = if (modal.parentRelativePath.isBlank()) "Create in project root" else "Create inside ${modal.parentRelativePath}",
+                subtitle = if (modal.parentRelativePath.isBlank()) "Create in project root" else "Create inside ${modal.parentRelativePath}/",
+                hint = "Use / to create folders, e.g. scripts/ui/ui_styles.gd",
+                placeholder = "scripts/ui/components",
                 initialValue = "scenes",
+                parentRelativePath = modal.parentRelativePath,
+                isFolder = true,
+                existingNodes = state.project?.files.orEmpty(),
                 confirmLabel = "Create",
                 onConfirm = { onCreateFolder(modal.parentRelativePath, it) },
                 onDismiss = onDismiss,
@@ -683,6 +696,149 @@ private fun TextPromptDialog(
             PillButton(
                 text = confirmLabel,
                 enabled = value.isNotBlank(),
+                onClick = { onConfirm(value.trim()) },
+                testTag = "prompt_dialog_confirm",
+            )
+        },
+        dismissButton = {
+            PillButton(
+                text = "Cancel",
+                variant = PillButtonVariant.Ghost,
+                onClick = onDismiss,
+            )
+        },
+    )
+}
+
+@Composable
+private fun PathPromptDialog(
+    title: String,
+    subtitle: String,
+    hint: String,
+    placeholder: String,
+    initialValue: String,
+    parentRelativePath: String,
+    isFolder: Boolean,
+    existingNodes: List<ProjectFileNode>,
+    confirmLabel: String,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val tokens = GDScriptPadTheme.tokens
+    var value by remember { mutableStateOf(initialValue) }
+    var debouncedValue by remember { mutableStateOf(initialValue) }
+    LaunchedEffect(value) {
+        delay(120)
+        debouncedValue = value
+    }
+    val existingPaths = remember(existingNodes) {
+        val dirs = mutableSetOf<String>()
+        val files = mutableSetOf<String>()
+        fun walk(list: List<ProjectFileNode>) {
+            for (node in list) {
+                if (node.isDirectory) {
+                    dirs.add(node.relativePath)
+                    walk(node.children)
+                } else {
+                    files.add(node.relativePath)
+                }
+            }
+        }
+        walk(existingNodes)
+        dirs to files
+    }
+    val validation = remember(debouncedValue, parentRelativePath) {
+        runCatching {
+            ProjectRepository.resolveRelativeProjectPath(parentRelativePath, debouncedValue)
+        }
+    }
+    val resolvedPath = validation.getOrNull()
+    val errorText = validation.exceptionOrNull()?.message
+
+    val (missingChain, conflictWarning) = remember(resolvedPath, existingPaths, isFolder) {
+        if (resolvedPath == null) {
+            emptyList<String>() to null
+        } else {
+            val (dirs, files) = existingPaths
+            val segments = resolvedPath.split('/').filter { it.isNotEmpty() }
+            val chain = mutableListOf<String>()
+            var running = ""
+            val folderLimit = if (isFolder) segments.size else segments.size - 1
+            for (i in 0 until folderLimit) {
+                running = if (running.isEmpty()) segments[i] else "$running/${segments[i]}"
+                if (running !in dirs) {
+                    chain.add("$running/")
+                }
+            }
+            if (!isFolder && segments.isNotEmpty()) {
+                chain.add(segments.last())
+            }
+            val conflict = when {
+                resolvedPath in files -> "Already exists as a file — will not overwrite."
+                resolvedPath in dirs -> "Folder '$resolvedPath/' already exists."
+                else -> null
+            }
+            chain to conflict
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = tokens.surfaceElevated,
+        title = { Text(title, color = tokens.textPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = tokens.textSecondary)
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = { value = it },
+                    singleLine = true,
+                    isError = debouncedValue.isNotBlank() && errorText != null,
+                    placeholder = { Text(placeholder, color = tokens.textSecondary.copy(alpha = 0.6f)) },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("prompt_dialog_input"),
+                )
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.textSecondary,
+                )
+                if (debouncedValue.isNotBlank() && errorText != null) {
+                    Text(
+                        text = errorText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.accentError,
+                    )
+                } else if (conflictWarning != null) {
+                    Text(
+                        text = conflictWarning,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.accentWarning,
+                    )
+                } else if (resolvedPath != null && missingChain.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = tokens.surfaceSecondary,
+                        border = BorderStroke(1.dp, tokens.borderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Will create: ${missingChain.joinToString(" → ")}",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.accentInfo,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            PillButton(
+                text = confirmLabel,
+                enabled = value == debouncedValue && resolvedPath != null && conflictWarning == null,
                 onClick = { onConfirm(value.trim()) },
                 testTag = "prompt_dialog_confirm",
             )

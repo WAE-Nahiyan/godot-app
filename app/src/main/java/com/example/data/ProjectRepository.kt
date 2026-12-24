@@ -25,6 +25,8 @@ data class ProjectLaunchValidation(
     val mainScenePath: String? = null,
 )
 
+class EntryAlreadyExistsException(message: String) : IOException(message)
+
 /**
  * Owns all Godot projects under real filesystem paths inside:
  * `context.getExternalFilesDir(null)/projects/` (falls back to `filesDir/projects/`).
@@ -38,6 +40,8 @@ class ProjectRepository(private val context: Context) {
         const val MAX_TEXT_FILE_BYTES = 2L * 1024L * 1024L // 2 MB text editor guard
         private const val IMPORT_STAGING_PREFIX = ZipUtils.IMPORT_STAGING_PREFIX
 
+        private val drivePrefixRegex = Regex("^[a-zA-Z]:.*")
+
         fun validateEntryName(rawName: String): String {
             val clean = rawName.trim()
             require(
@@ -49,6 +53,72 @@ class ProjectRepository(private val context: Context) {
                     !clean.contains('\u0000'),
             ) { "Invalid name: '$rawName'." }
             return clean
+        }
+
+        /**
+         * Normalizes and validates a user-entered relative path (e.g. `scripts/ui/ui_styles.gd`).
+         * - Rejects null bytes, absolute paths (`/abs`, `C:/...`, `C:\...`), `..` traversal, `.` segments, and empty/whitespace segments.
+         * - Trims outer whitespace, converts `\` to `/`, collapses duplicate `/`, strips trailing `/`.
+         * - Reuses [ZipUtils.validateSafeZipEntryPath] for canonical path-safety enforcement.
+         */
+        fun normalizeAndValidateRelativePath(rawPath: String): String {
+            if (rawPath.contains('\u0000')) {
+                throw SecurityException("Path contains null byte.")
+            }
+            val trimmed = rawPath.trim()
+            if (trimmed.isEmpty()) {
+                throw IllegalArgumentException("Path cannot be empty.")
+            }
+            if (trimmed.startsWith("/") || trimmed.startsWith("\\") || drivePrefixRegex.matches(trimmed)) {
+                throw SecurityException("Absolute paths are not allowed: '$rawPath'.")
+            }
+
+            val converted = trimmed
+                .replace('\\', '/')
+                .replace(Regex("/+"), "/")
+                .trimEnd('/')
+
+            if (converted.isEmpty()) {
+                throw IllegalArgumentException("Path cannot be empty.")
+            }
+
+            val rawSegments = converted.split('/')
+            for (seg in rawSegments) {
+                if (seg.trim().isEmpty()) {
+                    throw IllegalArgumentException("Path contains an empty segment: '$rawPath'.")
+                }
+            }
+
+            val normalized = ZipUtils.validateSafeZipEntryPath(converted, isDirectory = false)
+            normalized.split('/').forEach { segment ->
+                validateEntryName(segment)
+            }
+            return normalized
+        }
+
+        /**
+         * Joins an optional parent folder relative path with a user-entered relative path safely.
+         */
+        fun resolveRelativeProjectPath(parentRelativePath: String, rawRelativePath: String): String {
+            val childNormalized = normalizeAndValidateRelativePath(rawRelativePath)
+            val parentTrimmed = parentRelativePath.trim()
+            if (parentTrimmed.isEmpty()) return childNormalized
+            val parentNormalized = normalizeAndValidateRelativePath(parentTrimmed)
+            return ZipUtils.validateSafeZipEntryPath("$parentNormalized/$childNormalized", isDirectory = false)
+        }
+
+        /**
+         * Sensible default starter content for newly created Godot files by extension.
+         */
+        fun defaultContentForPath(relativePath: String): String {
+            val lower = relativePath.lowercase()
+            return when {
+                lower.endsWith(".gd") -> "extends Node\n"
+                lower.endsWith(".tscn") -> "[gd_scene format=3]\n\n[node name=\"Root\" type=\"Node2D\"]\n"
+                lower.endsWith(".json") -> "{}"
+                lower.endsWith(".tres") -> "[gd_resource type=\"Resource\" format=3]\n"
+                else -> ""
+            }
         }
 
         fun requireInsideDir(root: File, target: File): File {
@@ -564,7 +634,7 @@ class ProjectRepository(private val context: Context) {
                 requireInsideDir(projectRoot, File(projectRoot, parentRelativePath))
             }
             val target = requireInsideDir(projectRoot, File(parent, cleanName))
-            if (target.exists()) throw IOException("'$cleanName' already exists.")
+            if (target.exists()) throw EntryAlreadyExistsException("'$cleanName' already exists.")
             if (!target.mkdirs()) throw IOException("Could not create folder '$cleanName'.")
             projectRoot.setLastModified(System.currentTimeMillis())
             val rel = target.relativeTo(projectRoot).invariantSeparatorsPath
@@ -572,6 +642,71 @@ class ProjectRepository(private val context: Context) {
                 id = target.absolutePath,
                 name = cleanName,
                 relativePath = rel,
+                isDirectory = true,
+            )
+        }
+    }
+
+    /**
+     * Creates a file at a relative path (e.g. `scripts/ui/ui_styles.gd`), auto-creating any missing
+     * parent directories under the active project root. Never overwrites existing files or folders.
+     */
+    suspend fun createFileAtPath(
+        project: ActiveProject,
+        parentRelativePath: String,
+        rawRelativePath: String,
+        initialContent: String? = null,
+    ): Result<ProjectFileNode> = withContext(Dispatchers.IO) {
+        runCatching {
+            val fullRelPath = resolveRelativeProjectPath(parentRelativePath, rawRelativePath)
+            val projectRoot = requireInsideDir(projectsRootDir, File(project.path))
+            val target = ZipUtils.resolveInsideDir(projectRoot, fullRelPath)
+            if (target.exists()) {
+                throw EntryAlreadyExistsException("'$fullRelPath' already exists.")
+            }
+            val parent = target.parentFile ?: throw IOException("Invalid parent directory for '$fullRelPath'.")
+            if (!parent.exists() && !parent.mkdirs()) {
+                throw IOException("Could not create parent folders for '$fullRelPath'.")
+            }
+            val content = initialContent ?: defaultContentForPath(fullRelPath)
+            target.writeText(content, Charsets.UTF_8)
+            projectRoot.setLastModified(System.currentTimeMillis())
+            val canonicalRel = target.relativeTo(projectRoot).invariantSeparatorsPath
+            ProjectFileNode(
+                id = target.absolutePath,
+                name = target.name,
+                relativePath = canonicalRel,
+                isDirectory = false,
+                sizeBytes = target.length(),
+            )
+        }
+    }
+
+    /**
+     * Creates a folder (and any missing parent directories) at a relative path (e.g. `scripts/ui/components`).
+     * Throws [EntryAlreadyExistsException] if a file or folder already exists at the resolved path.
+     */
+    suspend fun createFolderAtPath(
+        project: ActiveProject,
+        parentRelativePath: String,
+        rawRelativePath: String,
+    ): Result<ProjectFileNode> = withContext(Dispatchers.IO) {
+        runCatching {
+            val fullRelPath = resolveRelativeProjectPath(parentRelativePath, rawRelativePath)
+            val projectRoot = requireInsideDir(projectsRootDir, File(project.path))
+            val target = ZipUtils.resolveInsideDir(projectRoot, fullRelPath)
+            if (target.exists()) {
+                throw EntryAlreadyExistsException("Folder '$fullRelPath' already exists.")
+            }
+            if (!target.mkdirs()) {
+                throw IOException("Could not create folder '$fullRelPath'.")
+            }
+            projectRoot.setLastModified(System.currentTimeMillis())
+            val canonicalRel = target.relativeTo(projectRoot).invariantSeparatorsPath
+            ProjectFileNode(
+                id = target.absolutePath,
+                name = target.name,
+                relativePath = canonicalRel,
                 isDirectory = true,
             )
         }

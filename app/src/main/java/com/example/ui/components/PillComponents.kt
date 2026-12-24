@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -435,7 +436,7 @@ fun AnimatedDirtyDot(
     }
 }
 
-enum class SnackbarTone { Info, Success, Error }
+enum class SnackbarTone { Info, Success, Warning, Error }
 
 data class PillSnackbarData(
     val message: String,
@@ -468,11 +469,13 @@ fun FloatingPillSnackbar(
             val accent = when (data.tone) {
                 SnackbarTone.Info -> tokens.accentInfo
                 SnackbarTone.Success -> tokens.accentSuccess
+                SnackbarTone.Warning -> tokens.accentWarning
                 SnackbarTone.Error -> tokens.accentError
             }
             val icon = when (data.tone) {
                 SnackbarTone.Info -> Icons.Rounded.Info
                 SnackbarTone.Success -> Icons.Rounded.CheckCircle
+                SnackbarTone.Warning -> Icons.Rounded.WarningAmber
                 SnackbarTone.Error -> Icons.Rounded.ErrorOutline
             }
             Surface(

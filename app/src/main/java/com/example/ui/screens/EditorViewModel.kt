@@ -617,42 +617,67 @@ class EditorViewModel(
         }
     }
 
-    // File CRUD directly on real filesystem
-    fun createNewFile(parentRelativePath: String, fileName: String) {
+    // File CRUD directly on real filesystem (supports nested relative paths)
+    fun createNewFile(parentRelativePath: String, filePath: String, openAfterCreate: Boolean = true) {
         val project = _uiState.value.project ?: return
-        val template = when {
-            fileName.endsWith(".gd") -> "extends Node\n\nfunc _ready() -> void:\n    pass\n"
-            fileName.endsWith(".json") -> "{\n  \n}\n"
-            fileName.endsWith(".tscn") -> "[gd_scene format=3]\n\n[node name=\"Root\" type=\"Node2D\"]\n"
-            else -> ""
-        }
         viewModelScope.launch {
-            repository.createFile(project, parentRelativePath, fileName, template)
+            repository.createFileAtPath(project, parentRelativePath, filePath)
                 .onSuccess { node ->
                     dismissModal()
+                    val ancestorIds = ancestorFolderIds(project.path, node.relativePath, includeSelf = false)
+                    _uiState.update { state ->
+                        state.copy(expandedFolderIds = state.expandedFolderIds + ancestorIds)
+                    }
                     refreshProjectTree()
-                    openFile(node)
-                    showSnackbar("Created ${node.name}", SnackbarTone.Success)
+                    if (openAfterCreate) openFile(node)
+                    showSnackbar("Created ${node.relativePath}", SnackbarTone.Success)
                 }
                 .onFailure { err ->
-                    showSnackbar(err.message ?: "Failed to create file.", SnackbarTone.Error)
+                    val tone = if (err is com.example.data.EntryAlreadyExistsException) {
+                        SnackbarTone.Warning
+                    } else {
+                        SnackbarTone.Error
+                    }
+                    showSnackbar(err.message ?: "Failed to create file.", tone)
                 }
         }
     }
 
-    fun createNewFolder(parentRelativePath: String, folderName: String) {
+    fun createNewFolder(parentRelativePath: String, folderPath: String) {
         val project = _uiState.value.project ?: return
         viewModelScope.launch {
-            repository.createFolder(project, parentRelativePath, folderName)
+            repository.createFolderAtPath(project, parentRelativePath, folderPath)
                 .onSuccess { node ->
                     dismissModal()
+                    val ancestorIds = ancestorFolderIds(project.path, node.relativePath, includeSelf = true)
+                    _uiState.update { state ->
+                        state.copy(expandedFolderIds = state.expandedFolderIds + ancestorIds)
+                    }
                     refreshProjectTree()
-                    showSnackbar("Created folder ${node.name}", SnackbarTone.Success)
+                    showSnackbar("Created folder ${node.relativePath}", SnackbarTone.Success)
                 }
                 .onFailure { err ->
-                    showSnackbar(err.message ?: "Failed to create folder.", SnackbarTone.Error)
+                    val tone = if (err is com.example.data.EntryAlreadyExistsException) {
+                        SnackbarTone.Warning
+                    } else {
+                        SnackbarTone.Error
+                    }
+                    showSnackbar(err.message ?: "Failed to create folder.", tone)
                 }
         }
+    }
+
+    private fun ancestorFolderIds(projectPath: String, relativePath: String, includeSelf: Boolean): Set<String> {
+        val segments = relativePath.split('/').filter { it.isNotEmpty() }
+        val limit = if (includeSelf) segments.size else segments.size - 1
+        if (limit <= 0) return emptySet()
+        val ids = linkedSetOf<String>()
+        var current = File(projectPath)
+        for (i in 0 until limit) {
+            current = File(current, segments[i])
+            ids.add(current.absolutePath)
+        }
+        return ids
     }
 
     fun renameNode(node: ProjectFileNode, newName: String) {
